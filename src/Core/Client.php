@@ -163,6 +163,7 @@ class Client
      * @type bool $flood_sleep Auto-sleep & retry on FLOOD_WAIT (default true)
      * @type int $flood_sleep_limit Max FLOOD_WAIT seconds to wait before rethrowing (default 60)
      * @type bool $prime_peer_cache Load the dialog list into the peer cache when the pump starts (default true)
+     * @type PeerDatabase $peer_database The peer cache to use instead of one kept in the session directory
      * @type int $max_retries Max retries for transient/migrate errors (default 5)
      * @type array $dc_addresses Per-DC endpoint overrides: [dcId => 'host:port'|[host, port]]
      * @type bool $media Connect to the DC's media-only endpoint when known (media sockets)
@@ -308,7 +309,9 @@ class Client
             $this->dcId = $storedDc;
         }
 
-        $this->peerDb = new PeerDatabase($this->sessionDir, $sessionName, $this->files, $this->peerStore);
+        $this->peerDb = ($this->options['peer_database'] ?? null) instanceof PeerDatabase
+            ? $this->options['peer_database']
+            : new PeerDatabase($this->sessionDir, $sessionName, $this->files, $this->peerStore);
 
         $this->connectTcp();
 
