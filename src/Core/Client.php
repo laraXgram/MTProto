@@ -95,6 +95,9 @@ class Client
     private $connectionStateHandler = null;
     private ?TLParser $tlParser = null;
     private ?PeerDatabase $peerDb = null;
+
+    /** disconnect() was called: calls in flight are not retried. */
+    private bool $disconnectedByCaller = false;
     private ?\LaraGram\MTProto\Contracts\Store $peerStore = null;
     private ?\LaraGram\MTProto\Contracts\Store $sessionStore = null;
     private ?\LaraGram\MTProto\Contracts\Store $stateStore = null;
@@ -287,6 +290,7 @@ class Client
         if ($this->connected) {
             $this->disconnect();
         }
+        $this->disconnectedByCaller = false;
 
         $this->sessionName = $sessionName;
         $this->freshAuthKey = false;
@@ -331,6 +335,7 @@ class Client
      */
     public function disconnect(): void
     {
+        $this->disconnectedByCaller = true;
         if (!$this->connected) {
             return;
         }
@@ -1169,7 +1174,8 @@ class Client
                 }
 
                 if ($this->isTransientError($e)) {
-                    if (++$retries > $this->maxRetries) {
+                    // a connection closed on purpose is not coming back
+                    if ($this->disconnectedByCaller || ++$retries > $this->maxRetries) {
                         throw $e;
                     }
 
