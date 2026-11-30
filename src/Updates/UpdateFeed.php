@@ -42,6 +42,9 @@ class UpdateFeed
      */
     private bool $fetchingDifference = false;
 
+    /** The pump stopped: handlers neither start nor retry any more. */
+    private bool $stopped = false;
+
     /**
      * Postponed updates while fetching difference.
      * @var array[]
@@ -75,20 +78,47 @@ class UpdateFeed
     }
 
     /**
+     * Stop handling updates: the pump stopped, as when the client disconnects.
+     * A handler that fails afterwards is not retried, so nothing keeps
+     * waiting on a connection that is gone.
+     */
+    public function stop(): void
+    {
+        $this->stopped = true;
+    }
+
+    /**
+     * Handle updates again after stop(): the pump started again.
+     */
+    public function resume(): void
+    {
+        $this->stopped = false;
+    }
+
+    /**
      * Run a handler in its own coroutine when a runtime is available.
      */
     private function runHandler(callable $run, ?callable $retry = null): void
     {
+        if ($this->stopped) {
+            return;
+        }
+
         if ($this->runtime !== null && $this->runtime->isSupported() && $this->runtime->inCoroutine()) {
             // An exception escaping a coroutine would take the whole process down.
             $this->runtime->spawn(function () use ($run, $retry): void {
                 try {
                     $run();
                 } catch (\Throwable $e) {
+                    if ($this->stopped) {
+                        return;
+                    }
                     $this->logger?->warning('Update handler failed: ' . $e->getMessage() . ($retry !== null ? ' - retrying in 5s' : ''));
                     if ($retry !== null) {
                         $this->runtime->sleep(5.0);
-                        $retry();
+                        if (!$this->stopped) {
+                            $retry();
+                        }
                     }
                 }
             });

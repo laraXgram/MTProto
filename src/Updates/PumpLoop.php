@@ -119,6 +119,7 @@ class PumpLoop
     public function boot(): void
     {
         $this->running = true;
+        $this->feed->resume();
 
         $this->client->reconnect();
 
@@ -146,6 +147,7 @@ class PumpLoop
     public function stop(): void
     {
         $this->running = false;
+        $this->feed->stop();
         $this->state->save();
     }
 
