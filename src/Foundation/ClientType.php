@@ -221,7 +221,15 @@ enum ClientType: string
         'updateBotWidgetQuery' => 'widget_query',
         'updateInlineBotWidgetQuery' => 'widget_query',
         'updateBotWidgetCopyQuery' => 'widget_query',
+        'updateBotProfileWidgetQuery' => 'widget_query',
         'updateMessageWidgetData' => 'widget_data',
+        'updateBotProfileWidgetData' => 'widget_data',
+        'updateBotProfileWidget' => 'bot_profile_widget',
+
+        'updateReadFeed' => 'read_feed',
+        'updateForYouSettings' => 'feed_settings',
+
+        'updateSimBindState' => 'sim_bind_state',
     ];
 
     const MESSAGE_CONSTRUCTORS = [

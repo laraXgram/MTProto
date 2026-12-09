@@ -796,6 +796,26 @@ trait ClientHandlerTrait
         return $this->addListen('UPDATE', 'widget_data', $action);
     }
 
+    public function onBotProfileWidget(Closure|array|string $action)
+    {
+        return $this->addListen('UPDATE', 'bot_profile_widget', $action);
+    }
+
+    public function onReadFeed(Closure|array|string $action)
+    {
+        return $this->addListen('UPDATE', 'read_feed', $action);
+    }
+
+    public function onFeedSettings(Closure|array|string $action)
+    {
+        return $this->addListen('UPDATE', 'feed_settings', $action);
+    }
+
+    public function onSimBindState(Closure|array|string $action)
+    {
+        return $this->addListen('UPDATE', 'sim_bind_state', $action);
+    }
+
     public function onUpdate(Closure|array|string $action)
     {
         return $this->addListen('UPDATE', '*', $action)->fallback();

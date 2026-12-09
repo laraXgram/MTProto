@@ -65,8 +65,9 @@ use LaraGram\Support\Facades\Facade;
  * @method static \LaraGram\Listening\Listen onCallbackQueryData(string|array $pattern, \Closure|array|string $action) Callback queries matching a data pattern
  * @method static \LaraGram\Listening\Listen onInlineQuery(\Closure|array|string $action) Inline bot queries
  * @method static \LaraGram\Listening\Listen onChosenInlineResult(\Closure|array|string $action) Chosen inline results
- * @method static \LaraGram\Listening\Listen onWidgetQuery(\Closure|array|string $action) Queries sent to the bot by its widgets
- * @method static \LaraGram\Listening\Listen onWidgetData(\Closure|array|string $action) Widget data changes
+ * @method static \LaraGram\Listening\Listen onWidgetQuery(\Closure|array|string $action) Queries sent to the bot by its message, shared or profile widgets
+ * @method static \LaraGram\Listening\Listen onWidgetData(\Closure|array|string $action) Widget data changes (message and profile widgets)
+ * @method static \LaraGram\Listening\Listen onBotProfileWidget(\Closure|array|string $action) A bot's profile widget changed
  *
  * @method static \LaraGram\Listening\Listen onTyping(\Closure|array|string $action) Typing indicators
  * @method static \LaraGram\Listening\Listen onReadHistory(\Closure|array|string $action) Read-history events
@@ -143,6 +144,8 @@ use LaraGram\Support\Facades\Facade;
  * @method static \LaraGram\Listening\Listen onFolderPeers(\Closure|array|string $action) Folder-peers changes
  * @method static \LaraGram\Listening\Listen onSavedDialogPinned(\Closure|array|string $action) Saved dialog pinned/unpinned
  * @method static \LaraGram\Listening\Listen onPinnedSavedDialogs(\Closure|array|string $action) Pinned saved-dialogs set changed
+ * @method static \LaraGram\Listening\Listen onReadFeed(\Closure|array|string $action) Newsfeed read position changed
+ * @method static \LaraGram\Listening\Listen onFeedSettings(\Closure|array|string $action) Newsfeed settings changed
  *
  * @method static \LaraGram\Listening\Listen onNotifySettings(\Closure|array|string $action) Notify-settings changes
  * @method static \LaraGram\Listening\Listen onServiceNotification(\Closure|array|string $action) Service notifications from Telegram
@@ -193,6 +196,7 @@ use LaraGram\Support\Facades\Facade;
  *
  * @method static \LaraGram\Listening\Listen onNewAuthorization(\Closure|array|string $action) New authorization (login on the account)
  * @method static \LaraGram\Listening\Listen onLoginToken(\Closure|array|string $action) Login-token / sent-phone-code events
+ * @method static \LaraGram\Listening\Listen onSimBindState(\Closure|array|string $action) SIM-binding state of the account changed
  * @method static \LaraGram\Listening\Listen onWebPage(\Closure|array|string $action) Web-page (link preview) updates
  * @method static \LaraGram\Listening\Listen onConfig(\Closure|array|string $action) Config updates
  * @method static \LaraGram\Listening\Listen onDcOptions(\Closure|array|string $action) DC-options updates

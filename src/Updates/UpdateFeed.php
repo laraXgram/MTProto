@@ -904,8 +904,18 @@ class UpdateFeed
             // ── Widgets ──
             'updateBotWidgetQuery',
             'updateInlineBotWidgetQuery',
-            'updateBotWidgetCopyQuery' => $this->dispatchEvent('widgetQuery', $wrapped),
-            'updateMessageWidgetData' => $this->dispatchEvent('widgetData', $wrapped),
+            'updateBotWidgetCopyQuery',
+            'updateBotProfileWidgetQuery' => $this->dispatchEvent('widgetQuery', $wrapped),
+            'updateMessageWidgetData',
+            'updateBotProfileWidgetData' => $this->dispatchEvent('widgetData', $wrapped),
+            'updateBotProfileWidget' => $this->dispatchEvent('botProfileWidget', $wrapped),
+
+            // ── Newsfeed ──
+            'updateReadFeed' => $this->dispatchEvent('readFeed', $wrapped),
+            'updateForYouSettings' => $this->dispatchEvent('feedSettings', $wrapped),
+
+            // ── SIM binding ──
+            'updateSimBindState' => $this->dispatchEvent('simBindState', $wrapped),
 
             default => null,
         };
