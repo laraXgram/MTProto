@@ -8,8 +8,8 @@ use Generator;
 use LaraGram\MTProto\Exceptions\MTProtoException;
 
 /**
- * The built-in TON wallet (layer 232): balance, transactions, NFTs, TON
- * Connect sessions and the toncenter API proxy.
+ * The built-in TON wallet (layer 232): balance, transactions, NFTs, staking,
+ * TON Connect sessions and the toncenter API proxy.
  *
  * @mixin \LaraGram\MTProto\Core\Client
  */
@@ -102,6 +102,42 @@ trait HandlesWallet
         }
 
         return $this->invoke('wallet.exportSecretPhrase', $params);
+    }
+
+    /**
+     * The staking state of the wallet (layer 236): `walletStakingInfo` with
+     * `apr` (annual rate as a fraction, e.g. 0.114), `staked`, `available`
+     * and `pending_ton` in nanotons, `round_closes_at`, and the `halted` /
+     * `deposits_closed` flags.
+     */
+    public function getWalletStaking(): mixed
+    {
+        return $this->invoke('wallet.getStakingInfo', []);
+    }
+
+    /**
+     * Prepare a staking deposit of `$amount` nanotons, or the whole balance
+     * when null. Returns `walletStakingPrepared` (destination, value, body):
+     * the transaction the user signs and sends from their TON wallet; nothing
+     * is staked until then.
+     */
+    public function stakeTon(?int $amount = null): mixed
+    {
+        return $this->invoke('wallet.stake', $amount === null
+            ? ['stake_all' => true, 'amount' => 0]
+            : ['amount' => $amount]);
+    }
+
+    /**
+     * Prepare a withdrawal of `$amount` staked nanotons, or everything when
+     * null. Returns `walletStakingPrepared` to sign and send like
+     * {@see stakeTon()}; the funds arrive after the staking round closes.
+     */
+    public function unstakeTon(?int $amount = null): mixed
+    {
+        return $this->invoke('wallet.unstake', $amount === null
+            ? ['withdraw_all' => true, 'amount' => 0]
+            : ['amount' => $amount]);
     }
 
     /**

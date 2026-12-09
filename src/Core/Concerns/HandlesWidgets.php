@@ -10,8 +10,9 @@ use LaraGram\MTProto\Foundation\WidgetQuery;
 use LaraGram\MTProto\TL\TLObject;
 
 /**
- * HTML widgets in messages (layer 233). Sending, editing and answering are
- * for bots; any session can read a widget and send it queries.
+ * HTML widgets in messages (layer 233) and on bot profiles (layer 236).
+ * Sending, editing and answering are for bots; any session can read a widget
+ * and send it queries.
  *
  * @mixin \LaraGram\MTProto\Core\Client
  */
@@ -92,7 +93,8 @@ trait HandlesWidgets
     }
 
     /**
-     * Answer a query received through `Client::onWidgetQuery()`.
+     * Answer a query received through `Client::onWidgetQuery()`, whether it
+     * came from a message, a shared copy or the bot's profile widget.
      */
     public function answerWidgetQuery(int $queryId, ?string $result = null): mixed
     {
@@ -136,16 +138,69 @@ trait HandlesWidgets
     }
 
     /**
-     * The HTML of a received widget, from a message, its `messageMediaWidget`
-     * or a `botInlineMessageWidget`. Null when `$source` holds no valid widget.
+     * Replace the public data of the bot's profile widget, shown to everyone
+     * who opens the bot's profile. `$cacheTime` (5-3600 seconds) is how long
+     * clients may cache it; null keeps the current value. For bots only.
+     */
+    public function editProfileWidget(string $publicData, ?int $cacheTime = null): mixed
+    {
+        $params = ['public_data' => $publicData];
+        if ($cacheTime !== null) {
+            $params['cache_time'] = $cacheTime;
+        }
+
+        return $this->invoke('bots.editProfileWidgetData', $params);
+    }
+
+    /**
+     * Replace the data of the bot's profile widget that only `$user` sees.
+     * For bots only.
+     */
+    public function editProfileWidgetChatData(string|int|array $user, string $chatData): mixed
+    {
+        return $this->invoke('bots.editProfileWidgetChatData', ['user_id' => $user, 'chat_data' => $chatData]);
+    }
+
+    /**
+     * Send a query to a bot's profile widget and return the bot's answer.
+     * Works only after the user has started the bot. `$queryType` comes from
+     * {@see WidgetQuery}; the default is a plain data query.
+     */
+    public function queryProfileWidget(string|int|array $bot, string $data = '', ?array $queryType = null): ?string
+    {
+        $answer = $this->invoke('bots.getProfileWidgetQueryAnswer', [
+            'bot' => $bot,
+            'query_type' => $queryType ?? WidgetQuery::data(),
+            'data' => $data,
+        ]);
+
+        return $answer['result'] ?? null;
+    }
+
+    /**
+     * The current public data of a bot's profile widget, or
+     * `messages.widgetPublicDataNotModified` when `$hash` still matches.
+     */
+    public function getProfileWidgetPublicData(string|int|array $bot, int $hash = 0): mixed
+    {
+        return $this->invoke('bots.getProfileWidgetPublicData', ['bot' => $bot, 'hash' => $hash]);
+    }
+
+    /**
+     * The HTML of a received widget, from a message, its `messageMediaWidget`,
+     * a `botInlineMessageWidget`, or a bot's `botProfileWidget` (also accepted
+     * inside the `userFull` / `users.userFull` of the bot). Null when
+     * `$source` holds no valid widget.
      */
     public function widgetHtml(array|TLObject $source): ?string
     {
         $data = $source instanceof TLObject ? $source->toArray() : $source;
-        $media = $data['media'] ?? $data;
+        $data = $data['full_user'] ?? $data;
+        $data = $data instanceof TLObject ? $data->toArray() : $data;
+        $media = $data['media'] ?? $data['bot_profile_widget'] ?? $data;
         $media = $media instanceof TLObject ? $media->toArray() : $media;
 
-        if (!is_array($media) || !in_array($media['_'] ?? '', ['messageMediaWidget', 'botInlineMessageWidget'], true)) {
+        if (!is_array($media) || !in_array($media['_'] ?? '', ['messageMediaWidget', 'botInlineMessageWidget', 'botProfileWidget'], true)) {
             return null;
         }
 

@@ -152,7 +152,12 @@ trait ManagesChats
         return $result;
     }
 
-    public function joinChat(string|int|array $peer): mixed
+    /**
+     * Join a public chat, or a private one by its invite link. With
+     * `$forNews` a channel is joined hidden from the chat list, so its posts
+     * show only in the newsfeed (layer 236; not for invite links).
+     */
+    public function joinChat(string|int|array $peer, bool $forNews = false): mixed
     {
         if (is_string($peer)) {
             $ref = $this->requireResolver()->parseReference($peer);
@@ -161,7 +166,30 @@ trait ManagesChats
             }
         }
 
-        return $this->invoke('channels.joinChannel', ['channel' => $peer]);
+        $params = ['channel' => $peer];
+        if ($forNews) {
+            $params['for_news'] = true;
+        }
+
+        return $this->invoke('channels.joinChannel', $params);
+    }
+
+    /**
+     * Hide a joined channel from the chat list so its posts show only in the
+     * newsfeed, or bring it back with `$newsOnly` false (layer 236).
+     */
+    public function setChannelNewsOnly(string|int|array $channel, bool $newsOnly = true): mixed
+    {
+        return $this->invoke('channels.editChannelNews', ['channel' => $channel, 'news' => $newsOnly]);
+    }
+
+    /**
+     * Clear a chat's spam mark (`dialog.spam` / `peerSettings.spam`) and tell
+     * Telegram it is not spam (layer 236).
+     */
+    public function reportNotSpam(string|int|array $peer): mixed
+    {
+        return $this->invoke('messages.reportNotSpam', ['peer' => $peer]);
     }
 
     public function leaveChat(string|int|array $peer): mixed

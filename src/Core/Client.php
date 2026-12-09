@@ -35,6 +35,7 @@ use LaraGram\MTProto\Core\Concerns\HandlesDrafts;
 use LaraGram\MTProto\Core\Concerns\DownloadsMedia;
 use LaraGram\MTProto\Core\Concerns\MessagingExtras;
 use LaraGram\MTProto\Entities\EntityParser;
+use LaraGram\MTProto\Core\Concerns\HandlesFeed;
 use LaraGram\MTProto\Core\Concerns\HandlesWallet;
 use LaraGram\MTProto\Core\Concerns\HandlesWidgets;
 use LaraGram\MTProto\Core\Concerns\InteractsWithBots;
@@ -75,10 +76,11 @@ class Client
     use ManagesCommunities;
     use HandlesEphemeral;
     use InteractsWithBots;
+    use HandlesFeed;
     use HandlesWallet;
     use HandlesWidgets;
 
-    public const VERSION = '0.7.3';
+    public const VERSION = '0.8.0';
     public const LAYER = \LaraGram\MTProto\TL\SchemaSource::DEFAULT_LAYER;
 
     private ConnectionInterface $connection;
