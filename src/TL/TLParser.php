@@ -372,14 +372,20 @@ final class TLParser
     }
 
     /**
-     * Calculate CRC32 for constructor ID
+     * Calculate the constructor ID of a line written without `#id`: the CRC32
+     * of the line after Telegram's normalization. `name:flags.N?true` params
+     * are left out (they only set a flag bit), `bytes` hashes as `string`,
+     * braces are dropped and `Vector<T>` hashes as `Vector T`.
      */
     private function calculateCRC32(string $line): int
     {
-        // Normalize the line for CRC calculation
-        $normalized = preg_replace('/\s+/', ' ', trim($line));
-        $normalized = rtrim($normalized, ';');
-        
+        $normalized = preg_replace('/^([a-zA-Z0-9_.]+)#[0-9a-f]+/i', '$1', trim($line));
+        $normalized = str_replace(';', '', $normalized);
+        $normalized = preg_replace('/\s+[a-zA-Z0-9_]+:flags\d*\.\d+\?true(?=\s|$)/', '', $normalized);
+        $normalized = preg_replace('/([:?])bytes(?=\s|$)/', '$1string', $normalized);
+        $normalized = str_replace(['{', '}', '<', '>'], ['', '', ' ', ' '], $normalized);
+        $normalized = trim(preg_replace('/\s+/', ' ', $normalized));
+
         return crc32($normalized) & 0xFFFFFFFF;
     }
 
