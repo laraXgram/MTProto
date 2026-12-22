@@ -41,6 +41,15 @@ final class TLParser
 
     private \LaraGram\Filesystem\Filesystem $files;
 
+    /**
+     * How the constructors read so far are read, by constructor id: kept here
+     * so every serializer of the schema shares them.
+     *
+     * @internal {@see TLSerializer::plan()}
+     * @var array<int, array{0: string, 1: list<array{0: int, 1: string, 2: ?string, 3: int, 4: TLParameter}>}|null>
+     */
+    public array $readPlans = [];
+
     /** Process-wide parser shared by every client (the schema is read-only). */
     private static ?self $shared = null;
 
@@ -98,6 +107,7 @@ final class TLParser
      */
     public function loadCompiled(array $data): static
     {
+        $this->readPlans = [];
         $build = static function (array $row, string $class): TLConstructor|TLMethod {
             [$id, $fullName, $type, $rawParams] = $row;
 
@@ -155,6 +165,7 @@ final class TLParser
      */
     public function parse(string $content): void
     {
+        $this->readPlans = [];
         $this->layer = SchemaSource::layerFromContent($content) ?? $this->layer;
 
         // Remove multi-line comments
@@ -509,6 +520,7 @@ final class TLParser
      */
     public function loadFromJson(string $json): void
     {
+        $this->readPlans = [];
         $data = json_decode($json, true);
 
         foreach ($data['constructors'] ?? [] as $c) {
