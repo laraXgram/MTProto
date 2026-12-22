@@ -34,8 +34,14 @@ final class MessagePump
     private const MSG_DETAILED_INFO = 0x276d3ec6;
     private const MSG_NEW_DETAILED_INFO = 0x809db6df;
 
-    /** Seconds received msg_ids wait to be acknowledged together. */
+    /** Seconds received msg_ids wait to be acknowledged together, once there is a reason not to wait for the next ping. */
     private const ACK_DELAY = 1.0;
+
+    /** Received messages that may wait for the next ping to be acknowledged with it (TDLib's MAX_UNACKED_PACKETS). */
+    private const MAX_UNACKED_MESSAGES = 100;
+
+    /** Bytes that may wait so: Telegram keeps an answer, and repeats it after a reconnect, until it is acknowledged. */
+    private const MAX_UNACKED_BYTES = 262144;
 
     private TLSerializer $serializer;
 
@@ -50,6 +56,9 @@ final class MessagePump
 
     /** @var array<int> Server msg_ids awaiting acknowledgement. */
     private array $pendingAcks = [];
+
+    /** The size of the frames {@see $pendingAcks} came in. */
+    private int $unackedBytes = 0;
 
     /** A flush of {@see $pendingAcks} is already on its way. */
     private bool $ackFlushScheduled = false;
@@ -240,8 +249,8 @@ final class MessagePump
             $this->readLoop();
         });
 
-        // Keep-alive ping. Acks are flushed on demand ({@see scheduleAckFlush()}),
-        // so an idle link has no timer waking the process every second.
+        // Keep-alive ping, which takes the acks along ({@see addAck()}): neither
+        // an idle link nor a single update needs a timer of its own.
         $this->timers[] = $this->runtime->timer($this->pingInterval, function (): void {
             $this->sendPing();
         });
@@ -249,6 +258,7 @@ final class MessagePump
 
     public function stop(): void
     {
+        $this->sendLastAcks();
         $this->running = false;
 
         foreach ($this->timers as $id) {
@@ -261,6 +271,24 @@ final class MessagePump
 
         // Fail any callers still parked on a result channel.
         $this->failPending(new MTProtoException('Pump stopped'));
+    }
+
+    /**
+     * Acknowledge what waits for the next ping before the link closes, unless
+     * somebody is still writing: stopping never waits for a stuck link.
+     */
+    private function sendLastAcks(): void
+    {
+        if (!$this->running || $this->pendingAcks === [] || $this->writeLock === null
+            || !$this->runtime->inCoroutine() || !$this->connection->isConnected() || !$this->writeLock->pop(0.001)) {
+            return;
+        }
+        try {
+            $this->connection->send($this->encryptAcks(array_splice($this->pendingAcks, 0, 8192)));
+        } catch (\Throwable) {
+        } finally {
+            $this->writeLock->push(true);
+        }
     }
 
     /**
@@ -429,18 +457,11 @@ final class MessagePump
     }
 
     /**
-     * Encrypt + write a serialized message (fire-and-forget: ping, ack).
-     *
-     * @return int
+     * Write encrypted packets (fire-and-forget: ping, ack).
      */
-    private function sendEncrypted(string $messageData, bool $contentRelated): int
+    private function sendPackets(string $packets): void
     {
-        [$msgId, $packet] = $this->codec->encrypt($messageData, $contentRelated);
-        $this->stats['frames_out']++;
-        $this->stats['bytes_out'] += strlen($packet);
-        $this->withWriteLock(fn() => $this->connection->send($packet));
-
-        return $msgId;
+        $this->withWriteLock(fn() => $this->connection->send($packets));
     }
 
     /**
@@ -552,13 +573,13 @@ final class MessagePump
             }
         }
 
-        [$msgId, $body] = $this->codec->decrypt($data);
+        [$msgId, $body, $seqNo] = $this->codec->decrypt($data);
+        $this->unackedBytes += strlen($data);
+        $this->addAck($msgId, $seqNo);
         if ($body === null) {
             return; // stale session / dropped / failed checks
         }
 
-        $this->pendingAcks[] = $msgId;
-        $this->scheduleAckFlush();
         $this->dispatch($msgId, $body);
     }
 
@@ -604,11 +625,8 @@ final class MessagePump
             if ($offset + 16 > $dataLen) {
                 break;
             }
-            $msgId = unpack('P', substr($data, $offset, 8))[1];
-            $offset += 8;
-            $offset += 4; // seqno (unused)
-            $bodyLen = unpack('V', substr($data, $offset, 4))[1];
-            $offset += 4;
+            ['id' => $msgId, 'seq' => $seqNo, 'length' => $bodyLen] = unpack('Pid/Vseq/Vlength', $data, $offset);
+            $offset += 16;
 
             if ($offset + $bodyLen > $dataLen) {
                 $bodyLen = $dataLen - $offset;
@@ -616,7 +634,7 @@ final class MessagePump
             $body = substr($data, $offset, $bodyLen);
             $offset += $bodyLen;
 
-            $this->pendingAcks[] = $msgId;
+            $this->addAck($msgId, $seqNo);
             try {
                 $this->dispatch($msgId, $body);
             } catch (\Throwable $e) {
@@ -882,8 +900,25 @@ final class MessagePump
     }
 
     /**
-     * Acknowledge the received msg_ids {@see ACK_DELAY} seconds after the
-     * first of them arrived, batching everything received meanwhile.
+     * Acknowledge a received message with the next ping, or shortly when much
+     * is waiting already. Like TDLib, which waits up to 30 seconds: a flush of
+     * its own costs as much as handling a small update. Only content-related
+     * messages, those with an odd seq_no, are acknowledged.
+     */
+    private function addAck(int $msgId, int $seqNo): void
+    {
+        if (($seqNo & 1) === 1) {
+            $this->pendingAcks[] = $msgId;
+        }
+        if ($this->pendingAcks !== []
+            && (count($this->pendingAcks) >= self::MAX_UNACKED_MESSAGES || $this->unackedBytes >= self::MAX_UNACKED_BYTES)) {
+            $this->scheduleAckFlush();
+        }
+    }
+
+    /**
+     * Acknowledge the received msg_ids in {@see ACK_DELAY} seconds, batching
+     * everything received meanwhile.
      */
     private function scheduleAckFlush(): void
     {
@@ -909,10 +944,10 @@ final class MessagePump
         }
 
         $acks = array_splice($this->pendingAcks, 0, 8192);
-        $payload = $this->serializer->serialize(['_' => 'msgs_ack', 'msg_ids' => $acks]);
+        $this->unackedBytes = 0;
 
         try {
-            $this->sendEncrypted($payload, false);
+            $this->sendPackets($this->encryptAcks($acks));
             if ($this->pendingAcks !== []) {
                 $this->scheduleAckFlush();
             }
@@ -925,8 +960,29 @@ final class MessagePump
     }
 
     /**
-     * Keep-alive: ping_delay_disconnect every pingInterval. Fire-and-forget -
-     * the pong is routed (and ignored) by the reader.
+     * @param list<int> $msgIds
+     */
+    private function encryptAcks(array $msgIds): string
+    {
+        return $this->encryptService(['_' => 'msgs_ack', 'msg_ids' => $msgIds]);
+    }
+
+    /**
+     * The packet of a message that isn't content-related (ping, ack).
+     */
+    private function encryptService(array $message): string
+    {
+        $packet = $this->codec->encrypt($this->serializer->serialize($message), false)[1];
+        $this->stats['frames_out']++;
+        $this->stats['bytes_out'] += strlen($packet);
+
+        return $packet;
+    }
+
+    /**
+     * Keep-alive: ping_delay_disconnect every pingInterval, in one write with
+     * the acks that wait for it. Fire-and-forget - the pong is routed (and
+     * ignored) by the reader.
      */
     private function sendPing(): void
     {
@@ -943,14 +999,18 @@ final class MessagePump
             }
             return;
         }
+        $acks = array_splice($this->pendingAcks, 0, 8192);
+        $this->unackedBytes = 0;
         try {
-            $payload = $this->serializer->serialize([
+            $packets = $acks === [] ? '' : $this->encryptAcks($acks);
+            $packets .= $this->encryptService([
                 '_' => 'ping_delay_disconnect',
                 'ping_id' => random_int(PHP_INT_MIN, PHP_INT_MAX),
                 'disconnect_delay' => (int)($this->pingInterval * 2.5),
             ]);
-            $this->sendEncrypted($payload, false);
+            $this->sendPackets($packets);
         } catch (\Throwable $e) {
+            $this->pendingAcks = array_merge($acks, $this->pendingAcks);
             $this->logger?->warning("Pump ping failed: {$e->getMessage()}");
         }
     }
