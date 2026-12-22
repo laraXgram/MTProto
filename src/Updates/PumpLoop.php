@@ -26,6 +26,7 @@ class PumpLoop
             $client->getSessionName(),
             $client->getFiles(),
             $client->getStateStore(),
+            $client->splitsUpdateState(),
         );
 
         $this->feed = new UpdateFeed($client, $this->state);

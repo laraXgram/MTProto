@@ -121,6 +121,7 @@ class Client
     private float $timeout = 10.0;
     private string $sessionDir = './sessions';
     private int $layer = self::LAYER;
+    private bool $splitUpdateState = false;
     private bool $floodSleep = true;
     private int $floodSleepLimit = 60;
     private int $maxRetries = 5;
@@ -165,6 +166,8 @@ class Client
      * @type float $timeout Connection timeout
      * @type string $session_dir Directory for session files
      * @type int $layer MTProto API layer (default: the compiled layer, {@see compiledLayer()})
+     * @type bool $split_update_state Keep the update state of channels in records of their own in `state_store`, for a
+     *       store where writing a small record is cheap (default false)
      * @type bool $flood_sleep Auto-sleep & retry on FLOOD_WAIT (default true)
      * @type int $flood_sleep_limit Max FLOOD_WAIT seconds to wait before rethrowing (default 60)
      * @type bool $prime_peer_cache Load the dialog list into the peer cache when the pump starts (default true)
@@ -201,6 +204,7 @@ class Client
         $this->timeout = $options['timeout'] ?? 10.0;
         $this->sessionDir = $options['session_dir'] ?? './sessions';
         $this->layer = (int)($options['layer'] ?? self::compiledLayer());
+        $this->splitUpdateState = (bool)($options['split_update_state'] ?? false);
         $this->floodSleep = (bool)($options['flood_sleep'] ?? true);
         $this->floodSleepLimit = (int)($options['flood_sleep_limit'] ?? 60);
         $this->maxRetries = (int)($options['max_retries'] ?? 5);
@@ -1297,6 +1301,14 @@ class Client
     public function getStateStore(): ?\LaraGram\MTProto\Contracts\Store
     {
         return $this->stateStore;
+    }
+
+    /**
+     * Whether the update state of channels is stored apart from the common one.
+     */
+    public function splitsUpdateState(): bool
+    {
+        return $this->splitUpdateState;
     }
 
     /**
