@@ -43,6 +43,9 @@ final class MessagePump
     /** Bytes that may wait so: Telegram keeps an answer, and repeats it after a reconnect, until it is acknowledged. */
     private const MAX_UNACKED_BYTES = 262144;
 
+    /** At least this many of the last updates are known, not to handle one Telegram repeats again. */
+    private const SEEN_UPDATES_LIMIT = 1024;
+
     private TLSerializer $serializer;
 
     /** Shared frame crypto. */
@@ -62,6 +65,12 @@ final class MessagePump
 
     /** A flush of {@see $pendingAcks} is already on its way. */
     private bool $ackFlushScheduled = false;
+
+    /** @var array<int, true> msg_ids of the last handled updates */
+    private array $seenUpdates = [];
+
+    /** @var array<int, true> the msg_ids before those of {@see $seenUpdates} */
+    private array $previousSeenUpdates = [];
 
     private bool $initialized = false;
     private bool $running = false;
@@ -607,7 +616,7 @@ final class MessagePump
             self::MSGS_STATE_REQ,
             self::MSG_DETAILED_INFO,
             self::MSG_NEW_DETAILED_INFO => null,
-            default => $this->handleUpdateOrUnknown($body),
+            default => $this->handleUpdateOrUnknown($msgId, $body),
         };
     }
 
@@ -867,11 +876,21 @@ final class MessagePump
      * Anything not a service message is an update container - hand it off to the
      * update sink without ever blocking the reader.
      */
-    private function handleUpdateOrUnknown(string $body): void
+    private function handleUpdateOrUnknown(int $msgId, string $body): void
     {
         if ($this->updateHandler === null) {
             return;
         }
+
+        // sent again as its ack had not arrived yet, as after a reconnect
+        if (isset($this->seenUpdates[$msgId]) || isset($this->previousSeenUpdates[$msgId])) {
+            return;
+        }
+        if (count($this->seenUpdates) >= self::SEEN_UPDATES_LIMIT) {
+            $this->previousSeenUpdates = $this->seenUpdates;
+            $this->seenUpdates = [];
+        }
+        $this->seenUpdates[$msgId] = true;
 
         try {
             $decoded = $this->serializer->deserialize($body);
