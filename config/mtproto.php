@@ -14,6 +14,23 @@ return [
 
     /*
     |--------------------------------------------------------------------------
+    | Auth String
+    |--------------------------------------------------------------------------
+    |
+    | Log the default session in with a portable session string instead of a
+    | session file: no handshake, no login, nothing to copy between servers.
+    | Export one with `php laragram client:auth-string`. LaraGram, Telethon /
+    | GramJS and Pyrogram strings are accepted; encrypted LaraGram strings
+    | (`lg2e:`) need the session key below. Other sessions take their own
+    | string from `sessions.<name>.auth_string`.
+    |
+    | The string IS the account - keep it in secrets, never in the repository.
+    |
+    */
+    'auth_string' => env('CLIENT_AUTH_STRING'),
+
+    /*
+    |--------------------------------------------------------------------------
     | Sessions (multi-account)
     |--------------------------------------------------------------------------
     |
@@ -46,18 +63,48 @@ return [
     | The pump runs INSIDE the Surge server automatically - `php laragram
     | surge:start` boots the HTTP surface and the userbot pump together (app
     | booted once, non-blocking). No manual wiring: PumpProcess registers itself
-    | as a Surge process when Surge is installed. Set `autostart` to false to
-    | opt out (e.g. to run the pump via `client:start` instead).
+    | as a Surge process when Surge is installed, on every Surge server: Swoole
+    | forks it, RoadRunner and FrankenPHP run it with the PHP CLI binary (which
+    | then needs the swoole extension). Set `autostart` to false to opt out
+    | (e.g. to run the pump via `client:start` instead).
     |
     | `sessions`: which sessions the pump boots - one reader coroutine each, on
     | one shared runtime. Empty = every session in 'sessions' above (plus
     | 'default'). Only already-authorized sessions start (no interactive auth in
-    | a server).
+    | a server). Without any, the pump waits and re-checks every
+    | `session_check_interval` seconds.
+    |
+    | `isolation`: how application state is reset between updates. "concurrent"
+    | handles updates concurrently and flushes state once none is running;
+    | "sandbox" handles one update at a time, each in a fresh application
+    | sandbox (like Surge requests). Network I/O and RPC stay concurrent.
     |
     */
     'surge' => [
         'autostart' => true,
         'sessions' => [],
+        'session_check_interval' => 30,
+        'isolation' => env('CLIENT_SURGE_ISOLATION', 'concurrent'),
+    ],
+
+    /*
+    |--------------------------------------------------------------------------
+    | Pump RPC
+    |--------------------------------------------------------------------------
+    |
+    | The pump process owns the session connections, so other processes (Surge
+    | HTTP workers, MCP servers, ...) must not open their own connection on the
+    | same session. When enabled, the pump serves calls on a local Unix socket
+    | and ClientManager::invoker() forwards to it whenever the socket exists.
+    |
+    | `socket`: null = storage/framework/mtproto-rpc.sock (or a temp path when
+    | that is too long for a Unix socket).
+    |
+    */
+    'rpc' => [
+        'enabled' => env('CLIENT_RPC_ENABLED', true),
+        'socket' => env('CLIENT_RPC_SOCKET'),
+        'timeout' => 30,
     ],
 
     /*
@@ -182,13 +229,25 @@ return [
     |
     | driver: Session storage driver ("file", "database", "redis")
     | path: For file driver, where to store sessions
-    | name: Default session name
+    | name: Default session name (the one CLIENT_AUTH_STRING logs in)
     |
     */
     'session' => [
         'driver' => env('CLIENT_SESSION_DRIVER', 'swoole-table'),
         'path' => env('CLIENT_SESSION_PATH', storage_path('app/clients/sessions')),
         'name' => env('CLIENT_SESSION_NAME', 'default'),
+
+        // One process per session: a second process connecting the same
+        // session fails fast instead of getting the auth key revoked.
+        'lock' => env('CLIENT_SESSION_LOCK', true),
+
+        // Encrypt session state at rest (auth key, peer access hashes, update
+        // state) in every store driver. key: CLIENT_SESSION_KEY, else APP_KEY.
+        // Existing plain-text sessions are encrypted on their next write.
+        'encryption' => [
+            'enabled' => env('CLIENT_SESSION_ENCRYPT', false),
+            'key' => env('CLIENT_SESSION_KEY'),
+        ],
     ],
 
     /*
@@ -302,16 +361,25 @@ return [
 
     /*
     |--------------------------------------------------------------------------
-    | API Layer
+    | API Layer & TL Schema
     |--------------------------------------------------------------------------
     |
-    | Telegram API layer version. MUST match the compiled TL schema + Generated
-    | types (currently 228). Do not raise this without regenerating both the
-    | .tl schema and the Generated/Types together (php bin/compile-tl.php) — the
-    | server would otherwise reply with constructors the deserializer cannot parse.
+    | layer: null (recommended) = the layer the Generated classes were compiled
+    | from (the "// LAYER N" marker of the schema). Only set it to force another
+    | layer, and only together with a schema compiled for that layer - the
+    | server would otherwise reply with constructors the parser cannot read.
+    |
+    | schema.path: where `php laragram client:schema:publish` copies the .tl
+    | files so you can edit them (e.g. to run your own layer). When the API
+    | schema exists there, `php laragram client:compile` compiles it instead of
+    | the package copy.
     |
     */
-    'layer' => 228,
+    'layer' => env('CLIENT_LAYER'),
+
+    'schema' => [
+        'path' => env('CLIENT_SCHEMA_PATH', resource_path('mtproto/schemas')),
+    ],
 
     /*
     |--------------------------------------------------------------------------

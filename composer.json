@@ -21,7 +21,8 @@
         "ext-openssl": "*",
         "ext-sockets": "*",
         "ext-zlib": "*",
-        "laraxgram/surge": "^1"
+        "laraxgram/core": "^4.5",
+        "laraxgram/surge": "^2.0"
     },
     "suggest": {
         "ext-swoole": "For non-blocking coroutine I/O. (SwooleDriver / Surge)",
@@ -44,12 +45,17 @@
             ]
         }
     },
+    "bin": [
+        "bin/compile-tl.php"
+    ],
     "scripts": {
         "post-update-cmd": [
             "@php bin/compile-tl.php"
         ],
-        "post-root-package-install": [
-            "@php bin/compile-tl.php"
+        "post-install-cmd": [
+            "@php bin/compile-tl.php",
+            "@php laragram install:client",
+            "@php laragram vendor:publish --tag=mtproto-config"
         ],
         "compile-tl": [
             "@php bin/compile-tl.php"

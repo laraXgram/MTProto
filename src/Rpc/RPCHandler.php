@@ -2,7 +2,7 @@
 
 declare(strict_types=1);
 
-namespace LaraGram\MTProto\RPC;
+namespace LaraGram\MTProto\Rpc;
 
 use LaraGram\MTProto\Contracts\ConnectionInterface;
 use LaraGram\MTProto\Contracts\TransportInterface;
@@ -39,7 +39,7 @@ final class RPCHandler
     private array $pendingAcks = [];
 
     /** @var int Current layer (overridden by Client::LAYER; must match parsed schema/types) */
-    private int $layer = 228;
+    private int $layer = \LaraGram\MTProto\TL\SchemaSource::DEFAULT_LAYER;
 
     /** @var bool Whether connection has been initialized */
     private bool $initialized = false;
@@ -303,8 +303,19 @@ final class RPCHandler
         $startTime = microtime(true);
 
         while (microtime(true) - $startTime < $timeout) {
-            $lengthData = $this->transport->readLength($this->connection);
+            try {
+                $lengthData = $this->transport->readLength($this->connection);
+            } catch (\LaraGram\MTProto\Exceptions\ReadTimeoutException) {
+                continue; // idle link on a frame boundary - keep waiting out the deadline
+            }
             $packet = $this->connection->receive($lengthData);
+            if ($packet === null) {
+                try {
+                    $this->connection->disconnect();
+                } catch (\Throwable) {
+                }
+                throw new MTProtoException("Timed out mid-frame ({$lengthData} bytes expected)");
+            }
             $data = $this->transport->unwrap($packet);
 
             $result = $this->processReceivedData($data);
@@ -597,7 +608,7 @@ final class RPCHandler
         $errorMsg = $errorMessages[$errorCode] ?? "code {$errorCode}";
 
         if ($errorCode === 48) {
-            $this->logger?->warning("Bad message: {$errorMsg} — salt updated, will retry");
+            $this->logger?->warning("Bad message: {$errorMsg} - salt updated, will retry");
             return [
                 '_' => 'bad_server_salt',
                 'msg_id' => $badMsg['bad_msg_id'] ?? 0,
@@ -608,7 +619,7 @@ final class RPCHandler
         }
 
         if ($errorCode >= 32 && $errorCode <= 35) {
-            $this->logger?->warning("Bad message: {$errorMsg} — regenerating session");
+            $this->logger?->warning("Bad message: {$errorMsg} - regenerating session");
             $this->session->regenerateSessionId();
             $this->initialized = false;
         }
@@ -708,21 +719,5 @@ final class RPCHandler
     public function getLayer(): int
     {
         return $this->layer;
-    }
-}
-
-/**
- * Represents a pending RPC message
- */
-final class PendingMessage
-{
-    public function __construct(
-        public readonly int    $msgId,
-        public readonly string $method,
-        public readonly array  $params,
-        public readonly float  $sentAt,
-        public int             $retries = 0,
-    )
-    {
     }
 }

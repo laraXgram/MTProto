@@ -2,7 +2,7 @@
 
 declare(strict_types=1);
 
-namespace LaraGram\MTProto\RPC;
+namespace LaraGram\MTProto\Rpc;
 
 use LaraGram\MTProto\Contracts\CryptoInterface;
 use LaraGram\MTProto\Contracts\SessionInterface;
@@ -22,14 +22,26 @@ final class FrameCodec
     /** Max allowed size of a gzip-decompressed payload (16 MiB). zip-bomb guard. */
     private const MAX_GZIP_OUTPUT = 16 * 1024 * 1024;
 
-    /** Max server msg_ids retained for replay detection. */
+    /** The reason a frame received before is dropped for. */
+    private const REPLAY = 'duplicate msg_id (replay)';
+
+    /** At least this many of the last server msg_ids are retained for replay detection. */
     private const SEEN_MSG_ID_LIMIT = 1024;
 
     /**
-     * Sliding window of server msg_ids already seen (replay protection).
+     * Server msg_ids already seen (replay protection). Once full, the window
+     * becomes the previous one and a new one starts, so nothing is ever sorted
+     * or copied on the way.
      * @var array<int, true>
      */
     private array $seenMsgIds = [];
+
+    /** @var array<int, true> */
+    private array $previousSeenMsgIds = [];
+
+    /** Memoized SHA1-derived auth key id (recomputing it per frame is waste). */
+    private ?string $authKeyIdCache = null;
+    private ?string $authKeyIdSource = null;
 
     public function __construct(
         private readonly CryptoInterface    $crypto,
@@ -38,6 +50,20 @@ final class FrameCodec
         private readonly ?LoggerInterface   $logger = null,
     )
     {
+    }
+
+    /**
+     * SHA1-derived 8-byte auth key id, memoized per key (a 256-byte string
+     * compare replaces a SHA1 per frame on the hot path).
+     */
+    public function authKeyId(string $authKey): string
+    {
+        if ($this->authKeyIdSource !== $authKey) {
+            $this->authKeyIdCache = $this->crypto->calculateAuthKeyId($authKey);
+            $this->authKeyIdSource = $authKey;
+        }
+
+        return $this->authKeyIdCache;
     }
 
     /**
@@ -59,7 +85,9 @@ final class FrameCodec
         $seqNo = $this->session->getSeqNo($contentRelated);
 
         // salt(8) + session_id(8) + msg_id(8) + seq_no(4) + length(4) + data
-        $innerData = $this->session->getServerSalt()
+        // No salt yet (a session seeded from a Telethon/Pyrogram/v2 string):
+        // send zeros - the server answers bad_server_salt with the real one.
+        $innerData = ($this->session->getServerSalt() ?? "\0\0\0\0\0\0\0\0")
             . $this->session->getSessionId()
             . pack('P', $msgId)
             . pack('V', $seqNo)
@@ -77,15 +105,15 @@ final class FrameCodec
         $kdf = $this->crypto->kdf($authKey, $msgKey, true);
         $encrypted = $this->crypto->aesIgeEncrypt($innerData, $kdf['aes_key'], $kdf['aes_iv']);
 
-        $authKeyId = $this->crypto->calculateAuthKeyId($authKey);
-
-        return [$msgId, $this->transport->wrap($authKeyId . $msgKey . $encrypted)];
+        return [$msgId, $this->transport->wrap($this->authKeyId($authKey) . $msgKey . $encrypted)];
     }
 
     /**
-     * Verify + decrypt one encrypted frame, returning [server_msg_id, body].
+     * Verify + decrypt one encrypted frame, returning [server_msg_id, body,
+     * seq_no]. The body is null for a frame to ignore; the seq_no is then 0
+     * unless the frame is a repetition, which has to be acknowledged again.
      *
-     * @return array{0: int, 1: string|null}
+     * @return array{0: int, 1: string|null, 2: int}
      */
     public function decrypt(string $data): array
     {
@@ -94,7 +122,7 @@ final class FrameCodec
             throw new SecurityException('No auth key for decryption');
         }
 
-        if (substr($data, 0, 8) !== $this->crypto->calculateAuthKeyId($authKey)) {
+        if (substr($data, 0, 8) !== $this->authKeyId($authKey)) {
             throw new SecurityException('Auth key ID mismatch');
         }
 
@@ -111,8 +139,7 @@ final class FrameCodec
 
         // salt(8) + session_id(8) + msg_id(8) + seq_no(4) + length(4) + body
         $sessionId = substr($decrypted, 8, 8);
-        $msgId = unpack('P', substr($decrypted, 16, 8))[1];
-        $length = unpack('V', substr($decrypted, 28, 4))[1];
+        ['id' => $msgId, 'seq' => $seqNo, 'length' => $length] = unpack('Pid/Vseq/Vlength', $decrypted, 16);
 
         // Validate the inner length before trusting it: plaintext is
         // header(32) + body + padding(12..1024); a forged length could drive an
@@ -129,16 +156,16 @@ final class FrameCodec
         // Soft drop: a reply for a regenerated session can still arrive.
         if ($sessionId !== $this->session->getSessionId()) {
             $this->logger?->warning('FrameCodec ignoring message with stale session ID');
-            return [$msgId, null];
+            return [$msgId, null, 0];
         }
 
         $reason = $this->checkServerMsgId($msgId);
         if ($reason !== null) {
             $this->logger?->warning("FrameCodec dropping server message {$msgId}: {$reason}");
-            return [$msgId, null];
+            return [$msgId, null, $reason === self::REPLAY ? $seqNo : 0];
         }
 
-        return [$msgId, substr($decrypted, 32, $length)];
+        return [$msgId, substr($decrypted, 32, $length), $seqNo];
     }
 
     /**
@@ -159,15 +186,15 @@ final class FrameCodec
             return 'timestamp out of window (drift ' . ($msgTime - $now) . 's)';
         }
 
-        if (isset($this->seenMsgIds[$msgId])) {
-            return 'duplicate msg_id (replay)';
+        if (isset($this->seenMsgIds[$msgId]) || isset($this->previousSeenMsgIds[$msgId])) {
+            return self::REPLAY;
         }
 
-        $this->seenMsgIds[$msgId] = true;
-        if (count($this->seenMsgIds) > self::SEEN_MSG_ID_LIMIT) {
-            ksort($this->seenMsgIds);
-            $this->seenMsgIds = array_slice($this->seenMsgIds, -self::SEEN_MSG_ID_LIMIT, null, true);
+        if (count($this->seenMsgIds) >= self::SEEN_MSG_ID_LIMIT) {
+            $this->previousSeenMsgIds = $this->seenMsgIds;
+            $this->seenMsgIds = [];
         }
+        $this->seenMsgIds[$msgId] = true;
 
         return null;
     }

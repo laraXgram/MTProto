@@ -6,9 +6,12 @@ namespace LaraGram\MTProto\Foundation;
 
 use LaraGram\Contracts\Foundation\Application;
 use LaraGram\MTProto\Auth\Authorization;
+use LaraGram\MTProto\Contracts\Invoker;
 use LaraGram\MTProto\Core\Client as MTProtoClient;
 use LaraGram\MTProto\Core\StoreRateLimiter;
 use LaraGram\MTProto\Core\TokenBucketRateLimiter;
+use LaraGram\MTProto\Rpc\LocalInvoker;
+use LaraGram\MTProto\Rpc\RemoteInvoker;
 
 class ClientManager
 {
@@ -25,6 +28,11 @@ class ClientManager
      * @var array<string, Authorization>
      */
     protected array $authorizations = [];
+
+    /**
+     * Whether this process runs the pump that owns the session connections.
+     */
+    protected static bool $ownsSessions = false;
 
     public function __construct(Application $app)
     {
@@ -47,7 +55,7 @@ class ClientManager
 
         if ($apiId === 0 || $apiHash === '') {
             throw new \RuntimeException(
-                'MTProto API credentials not configured. Set TELEGRAM_API_ID and TELEGRAM_API_HASH in .env'
+                "MTProto API credentials not configured for session '{$session}'. Set API_ID and API_HASH in .env (or mtproto.sessions.{$session}.api_id/api_hash)."
             );
         }
 
@@ -71,7 +79,7 @@ class ClientManager
             'test_mode' => (bool)($config['test_mode'] ?? false),
             'timeout' => (float)($config['connection']['timeout'] ?? 10),
             'session_dir' => $this->resolveSessionPath($config),
-            'layer' => (int)($config['layer'] ?? MTProtoClient::LAYER),
+            'layer' => is_numeric($config['layer'] ?? null) ? (int)$config['layer'] : null,
             'flood_sleep' => (bool)($config['flood_sleep'] ?? true),
             'flood_sleep_limit' => (int)($config['flood_sleep_limit'] ?? 60),
             'max_retries' => (int)($config['connection']['retry_count'] ?? 5),
@@ -84,6 +92,9 @@ class ClientManager
             'logger' => $this->app['mtproto.logger'] ?? null,
             'files' => $this->app['files'] ?? null,
             'runtime' => $runtime,
+            'auth_string' => $this->authString($session),
+            'session_key' => $this->sessionKey($config),
+            'lock' => filter_var($config['session']['lock'] ?? true, FILTER_VALIDATE_BOOLEAN),
         ];
 
         $client = new MTProtoClient($apiId, $apiHash, $options);
@@ -91,6 +102,63 @@ class ClientManager
         $this->clients[$session] = $client;
 
         return $client;
+    }
+
+    /**
+     * Get an invoker for the given session.
+     *
+     * When the MTProto pump runs in another process (e.g. a Surge process) and serves
+     * RPC, calls are forwarded to it instead of opening a second connection on the
+     * same session. Otherwise the calls run on this process' client.
+     */
+    public function invoker(string $session = 'default'): Invoker
+    {
+        if ($this->shouldInvokeRemotely()) {
+            return new RemoteInvoker(
+                $this->rpcSocket(),
+                $session,
+                (float)($this->app['config']['mtproto.rpc.timeout'] ?? 30),
+            );
+        }
+
+        return new LocalInvoker($this->client($session), $session);
+    }
+
+    /**
+     * Mark the current process as the owner of the session connections (the pump process).
+     */
+    public static function ownSessions(bool $owns = true): void
+    {
+        static::$ownsSessions = $owns;
+    }
+
+    /**
+     * Get the path of the local RPC socket served by the pump process.
+     */
+    public function rpcSocket(): string
+    {
+        $configured = $this->app['config']['mtproto.rpc.socket'] ?? null;
+
+        if (is_string($configured) && $configured !== '') {
+            return $configured;
+        }
+
+        $path = $this->app->storagePath('framework/mtproto-rpc.sock');
+
+        // Unix socket paths are limited to ~104 bytes on most systems.
+        return strlen($path) <= 100
+            ? $path
+            : rtrim(sys_get_temp_dir(), '/') . '/mtproto-rpc-' . md5($path) . '.sock';
+    }
+
+    /**
+     * Determine if calls should be forwarded to the pump process.
+     */
+    protected function shouldInvokeRemotely(): bool
+    {
+        return !static::$ownsSessions
+            && (bool)($this->app['config']['mtproto.rpc.enabled'] ?? true)
+            && file_exists($this->rpcSocket());
     }
 
     /**
@@ -131,6 +199,10 @@ class ClientManager
      */
     public function sessionExists(string $session = 'default'): bool
     {
+        if ($this->authString($session) !== null) {
+            return true;
+        }
+
         $config = $this->sessionConfig($session);
         $dir = $this->resolveSessionPath($config);
         $file = rtrim($dir, '/') . '/' . $session . '.session';
@@ -147,11 +219,29 @@ class ClientManager
         $dir = $this->resolveSessionPath($config);
         $file = rtrim($dir, '/') . '/' . $session . '.session';
 
+        if ($this->authString($session) !== null) {
+            return true;
+        }
+
         if (!file_exists($file)) {
             return false;
         }
 
-        $data = json_decode(file_get_contents($file), true);
+        $content = (string) file_get_contents($file);
+        if (str_starts_with($content, \LaraGram\MTProto\Store\EncryptedStore::PREFIX)) {
+            $key = $this->sessionKey($config);
+            if ($key === null) {
+                return true; // encrypted: never mistake it for "no session" and overwrite it
+            }
+            try {
+                $content = \LaraGram\MTProto\Store\EncryptedStore::encrypter($key)
+                    ->decryptString(substr($content, strlen(\LaraGram\MTProto\Store\EncryptedStore::PREFIX)));
+            } catch (\Throwable) {
+                return true;
+            }
+        }
+
+        $data = json_decode($content, true);
 
         return is_array($data) && !empty($data['auth_key']);
     }
@@ -233,7 +323,15 @@ class ClientManager
             }
         }
 
-        return $sessions;
+        // Sessions that log in with an auth string need no file at all.
+        $config = $this->app['config']['mtproto'] ?? [];
+        foreach (array_merge([(string) ($config['session']['name'] ?? 'default')], array_keys((array) ($config['sessions'] ?? []))) as $name) {
+            if ($this->authString((string) $name) !== null) {
+                $sessions[] = (string) $name;
+            }
+        }
+
+        return array_values(array_unique($sessions));
     }
 
     /**
@@ -251,6 +349,43 @@ class ClientManager
         return is_array($override) && $override !== []
             ? array_replace_recursive($base, $override)
             : $base;
+    }
+
+    /**
+     * The auth string a session logs in with: its own
+     * `sessions.<name>.auth_string`, or the global one for the default session.
+     */
+    public function authString(string $session): ?string
+    {
+        $config = $this->app['config']['mtproto'] ?? [];
+
+        $string = $config['sessions'][$session]['auth_string'] ?? null;
+        if ($string === null && $session === (string) ($config['session']['name'] ?? 'default')) {
+            $string = $config['auth_string'] ?? null;
+        }
+
+        return is_string($string) && trim($string) !== '' ? trim($string) : null;
+    }
+
+    /**
+     * The key session state is encrypted with, or null when encryption is off.
+     */
+    protected function sessionKey(array $config): ?string
+    {
+        $encryption = (array) ($config['session']['encryption'] ?? []);
+
+        if (!filter_var($encryption['enabled'] ?? false, FILTER_VALIDATE_BOOLEAN)) {
+            return null;
+        }
+
+        $key = $encryption['key'] ?? null;
+        $key = is_string($key) && $key !== '' ? $key : ($this->app['config']['app.key'] ?? null);
+
+        if (!is_string($key) || $key === '') {
+            throw new \RuntimeException('Session encryption is enabled but neither CLIENT_SESSION_KEY nor APP_KEY is set.');
+        }
+
+        return $key;
     }
 
     /**

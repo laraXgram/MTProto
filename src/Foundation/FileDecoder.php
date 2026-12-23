@@ -5,29 +5,56 @@ declare(strict_types=1);
 namespace LaraGram\MTProto\Foundation;
 
 use LaraGram\MTProto\Core\Client;
+use LaraGram\MTProto\Transfer\ParallelTransfer;
 use LaraGram\MTProto\Exceptions\MTProtoException;
 use LaraGram\MTProto\TL\TLObject;
 
 class FileDecoder
 {
     /**
-     * Default chunk size for downloads (512 KB).
-     * Must be divisible by 4096 and <= 1MB (1048576).
+     * Default chunk size for downloads (1 MB - Telegram's maximum).
+     * Must be divisible by 4096, <= 1MB (1048576), and offsets stay
+     * chunk-aligned so a request never crosses a 1MB file boundary
+     * (required with the `precise` flag).
      */
-    protected const CHUNK_SIZE = 524288; // 512 * 1024
+    protected const CHUNK_SIZE = 1048576; // 1024 * 1024
 
     /**
      * Maximum chunk size (1 MB, Telegram's limit).
      */
     protected const MAX_CHUNK_SIZE = 1048576; // 1024 * 1024
 
+    /** Default number of concurrent chunk fetches on the parallel path. */
+    public const DEFAULT_CONCURRENCY = 4;
+
     protected Client $client;
     protected \LaraGram\Filesystem\Filesystem $files;
+
+    /**
+     * Max concurrent chunk fetches (default 4). 1 = serial (the legacy
+     * behaviour). Raise via {@see withConcurrency()} to parallelise downloads.
+     */
+    private int $concurrency = self::DEFAULT_CONCURRENCY;
+
+    public bool $precise = true;
 
     public function __construct(Client $client)
     {
         $this->client = $client;
         $this->files = $client->getFiles();
+    }
+
+    /**
+     * Set how many chunks are fetched concurrently. The parallel path only
+     * engages when the size is known, the runtime is coroutine-capable, and the
+     * target DC connection supports concurrent invokes (pump running); otherwise
+     * it transparently falls back to the serial loop.
+     */
+    public function withConcurrency(int $n): self
+    {
+        $this->concurrency = max(1, $n);
+
+        return $this;
     }
 
     /**
@@ -114,6 +141,18 @@ class FileDecoder
      */
     public function downloadToMemory(array $location, int $dcId, int $size = 0): string
     {
+        if ($this->canParallelize($dcId, $size)) {
+            $chunks = [];
+            $this->downloadChunksInOrder($location, $dcId, $size, static function (int $index, string $bytes) use (&$chunks): void {
+                $chunks[$index] = $bytes;
+            });
+            ksort($chunks);
+
+            $content = implode('', $chunks);
+
+            return ($size > 0 && strlen($content) > $size) ? substr($content, 0, $size) : $content;
+        }
+
         $chunks = [];
         $offset = 0;
         $chunkSize = self::CHUNK_SIZE;
@@ -170,6 +209,20 @@ class FileDecoder
         $handle = fopen($path, 'wb');
         if ($handle === false) {
             throw new MTProtoException("Cannot open file for writing: {$path}");
+        }
+
+        if ($this->canParallelize($dcId, $size)) {
+            try {
+                // A single consumer coroutine owns the handle, so ordered
+                // writes never race even though fetches run concurrently.
+                return $this->downloadChunksInOrder($location, $dcId, $size, static function (int $index, string $bytes) use ($handle, $path): void {
+                    if (fwrite($handle, $bytes) === false) {
+                        throw new MTProtoException("Failed to write to file: {$path}");
+                    }
+                });
+            } finally {
+                fclose($handle);
+            }
         }
 
         try {
@@ -320,7 +373,7 @@ class FileDecoder
         }
 
         if (!isset($photo['id'], $photo['access_hash'])) {
-            throw new MTProtoException('Photo is missing id/access_hash — cannot build a download location (a "min" object needs re-resolving first).');
+            throw new MTProtoException('Photo is missing id/access_hash - cannot build a download location (a "min" object needs re-resolving first).');
         }
 
         return [
@@ -355,7 +408,7 @@ class FileDecoder
     protected function resolveDocumentDirectLocation(array $doc): ?array
     {
         if (!isset($doc['id'], $doc['access_hash'])) {
-            throw new MTProtoException('Document is missing id/access_hash — cannot build a download location (a "min" object needs re-resolving first).');
+            throw new MTProtoException('Document is missing id/access_hash - cannot build a download location (a "min" object needs re-resolving first).');
         }
 
         return [
@@ -372,6 +425,150 @@ class FileDecoder
     }
 
     /**
+     * Whether the parallel download path is eligible for this transfer:
+     * concurrency asked for, size known (needed to compute chunk offsets), and
+     * the HOME client running its pump inside a coroutine runtime. The file's
+     * DC deliberately does NOT gate this: cross-DC concurrency comes from the
+     * pump-enabled media sockets minted inside {@see downloadChunksInOrder()}
+     * (the primary cross-DC pool sibling is sync and would always fail a
+     * supportsConcurrentInvoke() check, wrongly forcing serial downloads for
+     * any file living on another DC).
+     */
+    private function canParallelize(int $dcId, int $size): bool
+    {
+        if ($this->concurrency < 2 || $size <= self::CHUNK_SIZE) {
+            return false;
+        }
+
+        if (!$this->client->getRuntime()->isSupported()) {
+            return false;
+        }
+
+        return $this->client->supportsConcurrentInvoke();
+    }
+
+    /**
+     * Fetch every chunk of a known-size file concurrently through
+     * {@see ParallelTransfer} and hand them to $sink IN ORDER (0,1,2,…). A
+     * single consumer coroutine reorders arrivals and owns the sink, so $sink
+     * is always called sequentially and may safely own a file handle.
+     * Returns total bytes emitted.
+     *
+     * @param callable(int $index, string $bytes): void $sink
+     * @throws MTProtoException
+     */
+    private function downloadChunksInOrder(array $location, int $dcId, int $size, callable $sink): int
+    {
+        $runtime = $this->client->getRuntime();
+        $logger = $this->client->getLogger();
+        $chunkSize = self::CHUNK_SIZE;
+        $total = (int) ceil($size / $chunkSize);
+        $window = min($this->concurrency, $total);
+
+        try {
+            $conns = $this->client->mediaSockets($dcId);
+        } catch (\Throwable $e) {
+            $logger?->warning("media sockets unavailable for DC{$dcId}, using single connection: {$e->getMessage()}");
+            $conns = [$this->client->pool()->connection($dcId)];
+        }
+
+        // Only pump-driven connections tolerate concurrent invokes; a sync
+        // fallback (e.g. a cross-DC pool sibling) must never see overlapping
+        // RPCs, so collapse the window to strictly-serial in that case.
+        $concurrent = array_values(array_filter($conns, static fn (Client $c): bool => $c->supportsConcurrentInvoke()));
+        if ($concurrent !== []) {
+            $conns = $concurrent;
+        } else {
+            $conns = [$conns[0]];
+            $window = 1;
+            $logger?->warning("FileDecoder: no concurrent-capable socket for DC{$dcId} - download collapsed to SERIAL (throughput will be poor)");
+        }
+
+        $logger?->info("FileDecoder: parallel download DC{$dcId} - " . count($conns) . " socket(s), window {$window}, {$total} chunk(s)");
+
+        $transfer = new ParallelTransfer($runtime, $conns, $window, $logger);
+        $written = 0;
+        $error = null;
+
+        $runtime->run(function () use ($runtime, $transfer, $location, $dcId, $chunkSize, $total, $size, $sink, &$written, &$error): void {
+            $results = $runtime->channel($total);
+            $consumed = $runtime->channel(1);
+
+            // Consumer: reorder arrivals and emit contiguous chunks in order.
+            $runtime->spawn(function () use ($results, $consumed, $chunkSize, $size, $sink, &$written, &$error): void {
+                $pending = [];
+                $next = 0;
+                while (($item = $results->pop()) !== false && $item !== null) {
+                    [$idx, $bytes] = $item;
+                    $pending[$idx] = $bytes;
+
+                    while ($error === null && array_key_exists($next, $pending)) {
+                        $b = $pending[$next];
+                        unset($pending[$next]);
+
+                        // Trim the final chunk to the exact file size, and
+                        // refuse short chunks - they would corrupt the file.
+                        $chunkOffset = $next * $chunkSize;
+                        if (($chunkOffset + strlen($b)) > $size) {
+                            $b = substr($b, 0, $size - $chunkOffset);
+                        }
+                        $expected = min($chunkSize, $size - $chunkOffset);
+                        if (strlen($b) !== $expected) {
+                            $error = new MTProtoException("Short chunk at offset {$chunkOffset}: got " . strlen($b) . " of {$expected} bytes");
+                            break;
+                        }
+
+                        try {
+                            $sink($next, $b);
+                        } catch (\Throwable $e) {
+                            $error = $e;
+                            break;
+                        }
+                        $written += strlen($b);
+                        $next++;
+                    }
+                }
+                $consumed->push(true);
+            });
+
+            try {
+                $transfer->run(
+                    $total,
+                    function (int $index, Client $conn) use ($dcId, $location, $chunkSize, &$error): string {
+                        if ($error !== null) {
+                            throw $error; // the consumer failed - stop fetching
+                        }
+
+                        return $this->getFileChunkOn($conn, $dcId, $location, $index * $chunkSize, $chunkSize, raw: true)['bytes'] ?? '';
+                    },
+                    static function (int $index, string $bytes) use ($results): void {
+                        $results->push([$index, $bytes]);
+                    },
+                    static fn (): int => $chunkSize,
+                );
+            } catch (\Throwable $e) {
+                $error ??= $e;
+            } finally {
+                $results->push(null);
+                $consumed->pop();
+                $results->close();
+                $consumed->close();
+            }
+        });
+
+        if ($error !== null) {
+            throw $error instanceof MTProtoException ? $error : new MTProtoException($error->getMessage(), 0, $error);
+        }
+
+        $stats = $transfer->stats();
+        if ($stats['retries'] > 0) {
+            $logger?->info("FileDecoder: {$stats['parts']} chunk(s), {$stats['retries']} retried, {$stats['floods']} flood wait(s)");
+        }
+
+        return $written;
+    }
+
+    /**
      * Call upload.getFile for a single chunk.
      *
      * @param array $location InputFileLocation
@@ -383,21 +580,30 @@ class FileDecoder
      */
     protected function getFileChunk(array $location, int $dcId, int $offset, int $limit): array
     {
-        $pool = $this->client->pool();
-        $conn = $pool->connection($dcId);
+        return $this->getFileChunkOn($this->client->pool()->connection($dcId), $dcId, $location, $offset, $limit);
+    }
 
+    /**
+     * Fetch one chunk over an explicit connection (a primary pool client or a
+     * media socket). Same error handling as {@see getFileChunk}.
+     *
+     * @return array{_: string, type: array, mtime: int, bytes: string}
+     * @throws MTProtoException
+     */
+    protected function getFileChunkOn(Client $conn, int $dcId, array $location, int $offset, int $limit, bool $raw = false): array
+    {
         try {
-            $result = $this->fetchChunk($conn, $location, $offset, $limit);
+            $result = $this->fetchChunk($conn, $location, $offset, $limit, $raw);
         } catch (MTProtoException $e) {
             $msg = $e->getMessage();
 
             if ($dcId > 0 && $dcId !== $this->client->getDcId()
                 && str_contains($msg, 'AUTH_KEY_UNREGISTERED')) {
-                $pool->ensureAuthorized($dcId);
-                $result = $this->fetchChunk($conn, $location, $offset, $limit);
+                $this->client->pool()->ensureAuthorized($dcId);
+                $result = $this->fetchChunk($conn, $location, $offset, $limit, $raw);
             } elseif (str_contains($msg, 'FILE_REFERENCE_EXPIRED') || str_contains($msg, 'FILE_REFERENCE_INVALID')) {
                 throw new MTProtoException(
-                    'File reference expired — re-fetch the source message (getMessages) to obtain a fresh '
+                    'File reference expired - re-fetch the source message (getMessages) to obtain a fresh '
                     . 'file_reference, then download again.',
                     0,
                     $e,
@@ -415,16 +621,21 @@ class FileDecoder
     }
 
     /**
-     * Fetch one chunk over a specific (possibly cross-DC) connection.
+     * Fetch one chunk over a specific (possibly cross-DC) connection. `$raw`
+     * skips the client's own retries - the parallel engine retries instead.
      */
-    private function fetchChunk(Client $conn, array $location, int $offset, int $limit): mixed
+    private function fetchChunk(Client $conn, array $location, int $offset, int $limit, bool $raw = false): mixed
     {
-        return $conn->invoke('upload.getFile', [
-            'precise' => true,
+        $params = [
             'location' => $location,
             'offset' => $offset,
             'limit' => $limit,
-        ]);
+        ];
+        if ($this->precise) {
+            $params['precise'] = true;
+        }
+
+        return $raw ? $conn->invokeTransfer('upload.getFile', $params) : $conn->invoke('upload.getFile', $params);
     }
 
     /**

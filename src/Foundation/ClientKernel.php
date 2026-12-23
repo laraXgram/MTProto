@@ -85,7 +85,7 @@ class ClientKernel
         try {
             $response = $this->sendRequestThroughListener($request);
         } catch (ListenNotFoundException $e) {
-            // Let this propagate — caller decides whether to ignore it
+            // Let this propagate - caller decides whether to ignore it
             throw $e;
         } catch (Throwable $e) {
             $this->reportException($e);
@@ -189,12 +189,27 @@ class ClientKernel
         return $this->app;
     }
 
+    /**
+     * Set the application instance (e.g. a per-update Surge sandbox).
+     */
+    public function setApplication(Application $app): static
+    {
+        $this->app = $app;
+
+        return $this;
+    }
+
+    public function getListener(): ClientListener
+    {
+        return $this->listener;
+    }
+
     protected function reportException(Throwable $e): void
     {
         try {
             $this->app[ExceptionHandler::class]->report($e);
         } catch (Throwable) {
-            // ExceptionHandler not bound — try Log facade
+            // ExceptionHandler not bound - try Log facade
             try {
                 \LaraGram\Support\Facades\Log::error("[ClientKernel] {$e->getMessage()}", [
                     'exception' => $e,

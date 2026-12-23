@@ -31,6 +31,7 @@ enum ClientType: string
         'updateChannelMessageForwards' => 'message_forwards',
         'updateMessageExtendedMedia' => 'message_extended_media',
         'updateTranscribedAudio' => 'transcribed_audio',
+        'updateTranscribedAudioFile' => 'transcribed_audio_file',
         'updateGeoLiveViewed' => 'geo_live_viewed',
         'updateNewScheduledMessage' => 'scheduled_message',
         'updateDeleteScheduledMessages' => 'delete_scheduled',
@@ -165,6 +166,7 @@ enum ClientType: string
 
         'updatePinnedForumTopic' => 'pinned_forum_topic',
         'updatePinnedForumTopics' => 'pinned_forum_topics',
+        'updateEditForumTopic' => 'edited_forum_topic',
 
         'updatePeerSettings' => 'peer_settings',
         'updatePeerLocated' => 'peer_located',
@@ -209,6 +211,25 @@ enum ClientType: string
         'updateDeleteEphemeralMessages' => 'deleted_ephemeral_messages',
         'updateEphemeralBotCallbackQuery' => 'ephemeral_callback',
         'updateBotStarsSubscription' => 'bot_stars_subscription',
+
+        'updateWalletState' => 'wallet_state',
+        'updateSentWalletTransaction' => 'wallet_transaction',
+        'updateWalletGaslessInfo' => 'wallet_gasless_info',
+        'updateWalletTonConnectSession' => 'ton_connect_session',
+        'updateWalletTonConnectPendingDisconnect' => 'ton_connect_disconnect',
+
+        'updateBotWidgetQuery' => 'widget_query',
+        'updateInlineBotWidgetQuery' => 'widget_query',
+        'updateBotWidgetCopyQuery' => 'widget_query',
+        'updateBotProfileWidgetQuery' => 'widget_query',
+        'updateMessageWidgetData' => 'widget_data',
+        'updateBotProfileWidgetData' => 'widget_data',
+        'updateBotProfileWidget' => 'bot_profile_widget',
+
+        'updateReadFeed' => 'read_feed',
+        'updateForYouSettings' => 'feed_settings',
+
+        'updateSimBindState' => 'sim_bind_state',
     ];
 
     const MESSAGE_CONSTRUCTORS = [
@@ -246,6 +267,7 @@ enum ClientType: string
         'messageMediaGiveaway' => 'giveaway',
         'messageMediaGiveawayResults' => 'giveaway',
         'messageMediaPaidMedia' => 'paid_media',
+        'messageMediaWidget' => 'widget',
     ];
 
     const DOCUMENT_ATTRIBUTES = [

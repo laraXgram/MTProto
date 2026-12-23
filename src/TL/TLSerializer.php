@@ -27,6 +27,15 @@ final class TLSerializer
     private const BOOL_FALSE = 0xbc799737;
     private const NULL_CONSTRUCTOR = 0x56730bcc;
 
+    /** How a field is read, see {@see plan()}. */
+    private const READ_FLAGS = 0;
+    private const READ_TRUE = 1;
+    private const READ_INT = 2;
+    private const READ_LONG = 3;
+    private const READ_STRING = 4;
+    private const READ_OBJECT = 5;
+    private const READ_OTHER = 6;
+
     /** @var string Binary buffer */
     private string $buffer = '';
 
@@ -101,7 +110,12 @@ final class TLSerializer
                     $flagIndex = $param->getFlagIndex();
                     
                     if (isset($flags[$flagField])) {
-                        if (isset($object[$param->getName()])) {
+                        // A `true` flag is set by its value, so `false` leaves it off.
+                        $present = $param->getType() === 'true'
+                            ? !empty($object[$param->getName()])
+                            : isset($object[$param->getName()]);
+
+                        if ($present) {
                             // Set the bit if value is provided
                             $flags[$flagField] |= (1 << $flagIndex);
                         } else {
@@ -197,11 +211,9 @@ final class TLSerializer
             return ['_' => 'null'];
         }
 
-        // Get constructor from schema
-        $constructor = $this->parser->getConstructorById($constructorId)
-            ?? $this->parser->getMethodById($constructorId);
+        $plan = $this->parser->readPlans[$constructorId] ??= $this->plan($constructorId);
 
-        if (!$constructor) {
+        if ($plan === null) {
             // Gracefully handle unknown constructors instead of crashing.
             // Skip remaining data for this object - we cannot know its layout.
             $hex = sprintf('0x%08x', $constructorId);
@@ -214,39 +226,76 @@ final class TLSerializer
             return ['_' => 'unknown', '_constructor_id' => $hex];
         }
 
-        $result = ['_' => $constructor->getFullName()];
+        $result = ['_' => $plan[0]];
         $flags = [];
 
-        foreach ($constructor->getParams() as $param) {
-            // Handle flags field
-            if ($param->getType() === '#') {
-                $flags[$param->getName()] = $this->readInt();
-                $result[$param->getName()] = $flags[$param->getName()];
+        foreach ($plan[1] as [$read, $name, $flagField, $mask, $param]) {
+            if ($flagField !== null && (($flags[$flagField] ?? 0) & $mask) === 0) {
                 continue;
             }
 
-            // Check optional field
-            if ($param->isOptional()) {
-                $flagValue = $flags[$param->getFlagField()] ?? 0;
-                if (!($flagValue & (1 << $param->getFlagIndex()))) {
-                    continue;
-                }
-                
-                // Handle true type
-                if ($param->getType() === 'true') {
-                    $result[$param->getName()] = true;
-                    continue;
-                }
+            switch ($read) {
+                case self::READ_TRUE:
+                    $result[$name] = true;
+                    break;
+                case self::READ_INT:
+                    $result[$name] = $this->readInt();
+                    break;
+                case self::READ_LONG:
+                    $result[$name] = $this->readLong();
+                    break;
+                case self::READ_STRING:
+                    $result[$name] = $this->readString();
+                    break;
+                case self::READ_OBJECT:
+                    $result[$name] = $this->deserializeObject();
+                    break;
+                case self::READ_FLAGS:
+                    $result[$name] = $flags[$name] = $this->readInt();
+                    break;
+                default:
+                    $result[$name] = $this->deserializeValue($param->type, $param->isVector, $param->isBare);
             }
-
-            $result[$param->getName()] = $this->deserializeValue(
-                $param->getType(),
-                $param->isVector(),
-                $param->isBare()
-            );
         }
 
         return $result;
+    }
+
+    /**
+     * What reading an object of a constructor (or method) takes, worked out
+     * once: its name and, for each field, how it is read, its name, the flags
+     * field and bit it depends on (null when it is always there) and the
+     * parameter itself.
+     *
+     * @return array{0: string, 1: list<array{0: int, 1: string, 2: ?string, 3: int, 4: TLParameter}>}|null
+     */
+    private function plan(int $constructorId): ?array
+    {
+        $constructor = $this->parser->getConstructorById($constructorId)
+            ?? $this->parser->getMethodById($constructorId);
+        if ($constructor === null) {
+            return null;
+        }
+
+        $fields = [];
+        foreach ($constructor->getParams() as $param) {
+            $optional = $param->isOptional && $param->type !== '#';
+            $read = match (true) {
+                $param->type === '#' => self::READ_FLAGS,
+                $optional && $param->type === 'true' => self::READ_TRUE,
+                $param->isVector => self::READ_OTHER,
+                default => match ($param->type) {
+                    'int', 'Int' => self::READ_INT,
+                    'long', 'Long' => self::READ_LONG,
+                    'string', 'String', 'bytes', 'Bytes' => self::READ_STRING,
+                    'int128', 'int256', 'double', 'Double', 'Bool' => self::READ_OTHER,
+                    default => self::READ_OBJECT,
+                },
+            };
+            $fields[] = [$read, $param->name, $optional ? (string) $param->flagField : null, $optional ? 1 << (int) $param->flagIndex : 0, $param];
+        }
+
+        return [$constructor->getFullName(), $fields];
     }
 
     /**
@@ -363,30 +412,32 @@ final class TLSerializer
 
     public function readInt(): int
     {
-        $this->ensureBytes(4);
-        $value = unpack('V', substr($this->buffer, $this->position, 4))[1];
-        $this->position += 4;
-        
-        // Handle signed int
-        if ($value >= 0x80000000) {
-            $value -= 0x100000000;
+        if ($this->position + 4 > strlen($this->buffer)) {
+            $this->ensureBytes(4);
         }
-        
-        return $value;
+        $value = unpack('V', $this->buffer, $this->position)[1];
+        $this->position += 4;
+
+        // Handle signed int
+        return $value >= 0x80000000 ? $value - 0x100000000 : $value;
     }
 
     public function readUint(): int
     {
-        $this->ensureBytes(4);
-        $value = unpack('V', substr($this->buffer, $this->position, 4))[1];
+        if ($this->position + 4 > strlen($this->buffer)) {
+            $this->ensureBytes(4);
+        }
+        $value = unpack('V', $this->buffer, $this->position)[1];
         $this->position += 4;
         return $value;
     }
 
     public function readLong(): int
     {
-        $this->ensureBytes(8);
-        $value = unpack('P', substr($this->buffer, $this->position, 8))[1];
+        if ($this->position + 8 > strlen($this->buffer)) {
+            $this->ensureBytes(8);
+        }
+        $value = unpack('P', $this->buffer, $this->position)[1];
         $this->position += 8;
         return $value;
     }
@@ -401,7 +452,9 @@ final class TLSerializer
 
     public function readString(): string
     {
-        $this->ensureBytes(1);
+        if ($this->position >= strlen($this->buffer)) {
+            $this->ensureBytes(1);
+        }
         $firstByte = ord($this->buffer[$this->position]);
         $this->position++;
 
@@ -416,14 +469,13 @@ final class TLSerializer
             $headerLen = 1;
         }
 
-        $this->ensureBytes($length);
+        if ($this->position + $length > strlen($this->buffer)) {
+            $this->ensureBytes($length);
+        }
         $value = substr($this->buffer, $this->position, $length);
-        $this->position += $length;
 
-        // Skip padding
-        $totalLen = $headerLen + $length;
-        $padding = (4 - ($totalLen % 4)) % 4;
-        $this->position += $padding;
+        // Skip the value and its padding to 4 bytes
+        $this->position += $length + (-($headerLen + $length) & 3);
 
         return $value;
     }

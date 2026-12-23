@@ -26,7 +26,7 @@ trait ManagesChats
         }
 
         return $this->invoke('messages.deleteChatUser', [
-            'chat_id' => $input['chat_id'],
+            'chat_id' => $this->basicChatId($input, __FUNCTION__),
             'user_id' => $user,
         ]);
     }
@@ -61,7 +61,7 @@ trait ManagesChats
         }
 
         return $this->invoke('messages.deleteChatUser', [
-            'chat_id' => $input['chat_id'],
+            'chat_id' => $this->basicChatId($input, __FUNCTION__),
             'user_id' => $user,
         ]);
     }
@@ -99,7 +99,7 @@ trait ManagesChats
         }
 
         return $this->invoke('messages.editChatAdmin', [
-            'chat_id' => $input['chat_id'],
+            'chat_id' => $this->basicChatId($input, __FUNCTION__),
             'user_id' => $user,
             'is_admin' => true,
         ]);
@@ -119,7 +119,7 @@ trait ManagesChats
         }
 
         return $this->invoke('messages.editChatAdmin', [
-            'chat_id' => $input['chat_id'],
+            'chat_id' => $this->basicChatId($input, __FUNCTION__),
             'user_id' => $user,
             'is_admin' => false,
         ]);
@@ -143,7 +143,7 @@ trait ManagesChats
         $result = null;
         foreach ($list as $user) {
             $result = $this->invoke('messages.addChatUser', [
-                'chat_id' => $input['chat_id'],
+                'chat_id' => $this->basicChatId($input, __FUNCTION__),
                 'user_id' => $user,
                 'fwd_limit' => $fwdLimit,
             ]);
@@ -152,7 +152,12 @@ trait ManagesChats
         return $result;
     }
 
-    public function joinChat(string|int|array $peer): mixed
+    /**
+     * Join a public chat, or a private one by its invite link. With
+     * `$forNews` a channel is joined hidden from the chat list, so its posts
+     * show only in the newsfeed (layer 236; not for invite links).
+     */
+    public function joinChat(string|int|array $peer, bool $forNews = false): mixed
     {
         if (is_string($peer)) {
             $ref = $this->requireResolver()->parseReference($peer);
@@ -161,7 +166,30 @@ trait ManagesChats
             }
         }
 
-        return $this->invoke('channels.joinChannel', ['channel' => $peer]);
+        $params = ['channel' => $peer];
+        if ($forNews) {
+            $params['for_news'] = true;
+        }
+
+        return $this->invoke('channels.joinChannel', $params);
+    }
+
+    /**
+     * Hide a joined channel from the chat list so its posts show only in the
+     * newsfeed, or bring it back with `$newsOnly` false (layer 236).
+     */
+    public function setChannelNewsOnly(string|int|array $channel, bool $newsOnly = true): mixed
+    {
+        return $this->invoke('channels.editChannelNews', ['channel' => $channel, 'news' => $newsOnly]);
+    }
+
+    /**
+     * Clear a chat's spam mark (`dialog.spam` / `peerSettings.spam`) and tell
+     * Telegram it is not spam (layer 236).
+     */
+    public function reportNotSpam(string|int|array $peer): mixed
+    {
+        return $this->invoke('messages.reportNotSpam', ['peer' => $peer]);
     }
 
     public function leaveChat(string|int|array $peer): mixed
@@ -173,7 +201,7 @@ trait ManagesChats
         }
 
         return $this->invoke('messages.deleteChatUser', [
-            'chat_id' => $input['chat_id'],
+            'chat_id' => $this->basicChatId($input, __FUNCTION__),
             'user_id' => 'me',
         ]);
     }
@@ -209,9 +237,13 @@ trait ManagesChats
 
     public function deleteChat(string|int|array $peer): mixed
     {
-        $this->assertChannel($peer, 'deleteChat');
+        $input = $this->inputPeerFor($peer);
 
-        return $this->invoke('channels.deleteChannel', ['channel' => $peer]);
+        if ($this->isChannelInput($input)) {
+            return $this->invoke('channels.deleteChannel', ['channel' => $peer]);
+        }
+
+        return $this->invoke('messages.deleteChat', ['chat_id' => $this->basicChatId($input, __FUNCTION__)]);
     }
 
     public function setChatTitle(string|int|array $peer, string $title): mixed
@@ -222,7 +254,7 @@ trait ManagesChats
             return $this->invoke('channels.editTitle', ['channel' => $peer, 'title' => $title]);
         }
 
-        return $this->invoke('messages.editChatTitle', ['chat_id' => $input['chat_id'], 'title' => $title]);
+        return $this->invoke('messages.editChatTitle', ['chat_id' => $this->basicChatId($input, __FUNCTION__), 'title' => $title]);
     }
 
     public function setChatDescription(string|int|array $peer, string $about): mixed
@@ -266,14 +298,15 @@ trait ManagesChats
 
     public function unpinAllMessages(string|int|array $peer): mixed
     {
-        return $this->invoke('messages.unpinAllMessages', ['peer' => $peer]);
+        return $this->drainAffectedHistory(fn () => $this->invoke('messages.unpinAllMessages', ['peer' => $peer]));
     }
 
     /**
-     * @param list<int> $ids
+     * @param int|list<int> $ids
      */
-    public function deleteChatMessages(string|int|array $peer, array $ids, bool $revoke = true): mixed
+    public function deleteChatMessages(string|int|array $peer, int|array $ids, bool $revoke = true): mixed
     {
+        $ids = is_array($ids) ? $ids : [$ids];
         $input = $this->inputPeerFor($peer);
 
         if ($this->isChannelInput($input)) {
@@ -319,6 +352,204 @@ trait ManagesChats
         return $this->invoke('messages.deleteExportedChatInvite', ['peer' => $peer, 'link' => $link]);
     }
 
+    /**
+     * Set the default permissions of every member (`$restrictions` is a
+     * {@see ChatRights::BANNED_FLAGS} list of what members may NOT do, or "all").
+     *
+     * @param list<string>|array<string,bool>|string $restrictions
+     */
+    public function setChatPermissions(string|int|array $peer, array|string $restrictions): mixed
+    {
+        return $this->invoke('messages.editChatDefaultBannedRights', [
+            'peer' => $peer,
+            'banned_rights' => ChatRights::banned($restrictions),
+        ]);
+    }
+
+    /**
+     * Set the slow mode delay of a supergroup in seconds (0 turns it off).
+     */
+    public function setSlowMode(string|int|array $peer, int $seconds): mixed
+    {
+        $this->assertChannel($peer, 'setSlowMode');
+
+        return $this->invoke('channels.toggleSlowMode', ['channel' => $peer, 'seconds' => $seconds]);
+    }
+
+    /**
+     * Forbid (or allow again) forwarding and saving the chat's messages.
+     */
+    public function setChatProtectedContent(string|int|array $peer, bool $enabled = true): mixed
+    {
+        return $this->invoke('messages.toggleNoForwards', ['peer' => $peer, 'enabled' => $enabled]);
+    }
+
+    /**
+     * Make `$user` the owner of a group or channel you own (needs the 2FA password).
+     */
+    public function transferChatOwnership(string|int|array $peer, string|int|array $user, string $password): mixed
+    {
+        return $this->invoke('messages.editChatCreator', [
+            'peer' => $peer,
+            'user_id' => $user,
+            'password' => $this->passwordCheck($password),
+        ]);
+    }
+
+    /**
+     * Get the t.me link of a supergroup or channel message.
+     */
+    public function getMessageLink(string|int|array $peer, int $msgId, bool $thread = false, bool $grouped = false): string
+    {
+        $this->assertChannel($peer, 'getMessageLink');
+
+        $params = ['channel' => $peer, 'id' => $msgId];
+        if ($thread) {
+            $params['thread'] = true;
+        }
+        if ($grouped) {
+            $params['grouped'] = true;
+        }
+
+        return (string) ($this->invoke('channels.exportMessageLink', $params)['link'] ?? '');
+    }
+
+    /**
+     * Move chats to the archive.
+     *
+     * @param string|int|array|list<string|int|array> $peers
+     */
+    public function archiveChats(string|int|array $peers): mixed
+    {
+        return $this->moveToFolder($peers, 1);
+    }
+
+    /**
+     * @param string|int|array|list<string|int|array> $peers
+     */
+    public function unarchiveChats(string|int|array $peers): mixed
+    {
+        return $this->moveToFolder($peers, 0);
+    }
+
+    /**
+     * Mute a chat's notifications until `$until` (a unix time; forever by default).
+     */
+    public function muteChat(string|int|array $peer, int $until = 0x7FFFFFFF): mixed
+    {
+        return $this->invoke('account.updateNotifySettings', [
+            'peer' => ['_' => 'inputNotifyPeer', 'peer' => $this->inputPeerFor($peer)],
+            'settings' => ['_' => 'inputPeerNotifySettings', 'mute_until' => $until],
+        ]);
+    }
+
+    public function unmuteChat(string|int|array $peer): mixed
+    {
+        return $this->muteChat($peer, 0);
+    }
+
+    /**
+     * Approve a user's request to join.
+     */
+    public function approveJoinRequest(string|int|array $peer, string|int|array $user): mixed
+    {
+        return $this->invoke('messages.hideChatJoinRequest', ['peer' => $peer, 'user_id' => $user, 'approved' => true]);
+    }
+
+    public function declineJoinRequest(string|int|array $peer, string|int|array $user): mixed
+    {
+        return $this->invoke('messages.hideChatJoinRequest', ['peer' => $peer, 'user_id' => $user]);
+    }
+
+    /**
+     * Approve every pending join request, or only those made through `$link`.
+     */
+    public function approveAllJoinRequests(string|int|array $peer, ?string $link = null): mixed
+    {
+        return $this->invoke('messages.hideAllChatJoinRequests', array_filter(
+            ['peer' => $peer, 'link' => $link, 'approved' => true],
+            static fn ($value): bool => $value !== null,
+        ));
+    }
+
+    public function declineAllJoinRequests(string|int|array $peer, ?string $link = null): mixed
+    {
+        return $this->invoke('messages.hideAllChatJoinRequests', array_filter(
+            ['peer' => $peer, 'link' => $link],
+            static fn ($value): bool => $value !== null,
+        ));
+    }
+
+    /**
+     * Preview a chat from its invite link or hash without joining it.
+     */
+    public function checkInviteLink(string $link): mixed
+    {
+        $reference = $this->requireResolver()->parseReference($link);
+
+        return $this->invoke('messages.checkChatInvite', [
+            'hash' => $reference['kind'] === 'invite' ? $reference['value'] : $link,
+        ]);
+    }
+
+    /**
+     * Upgrade a basic group to a supergroup.
+     */
+    public function convertToSupergroup(string|int|array $peer): mixed
+    {
+        return $this->invoke('messages.migrateChat', [
+            'chat_id' => $this->basicChatId($this->inputPeerFor($peer), __FUNCTION__),
+        ]);
+    }
+
+    /**
+     * Set the rank shown next to a member's name.
+     */
+    public function setChatMemberRank(string|int|array $peer, string|int|array $user, string $rank): mixed
+    {
+        return $this->invoke('messages.editChatParticipantRank', [
+            'peer' => $peer,
+            'participant' => $user,
+            'rank' => $rank,
+        ]);
+    }
+
+    /**
+     * Delete every message a member sent in a supergroup.
+     */
+    public function deleteChatMemberMessages(string|int|array $peer, string|int|array $user): mixed
+    {
+        $this->assertChannel($peer, __FUNCTION__);
+
+        return $this->drainAffectedHistory(fn () => $this->invoke('channels.deleteParticipantHistory', [
+            'channel' => $peer,
+            'participant' => $user,
+        ]));
+    }
+
+    public function markChatUnread(string|int|array $peer, bool $unread = true): mixed
+    {
+        return $this->invoke('messages.markDialogUnread', ['peer' => $peer, 'unread' => $unread]);
+    }
+
+    public function pinChat(string|int|array $peer, bool $pinned = true): mixed
+    {
+        return $this->invoke('messages.toggleDialogPin', ['peer' => $peer, 'pinned' => $pinned]);
+    }
+
+    /**
+     * @param string|int|array|list<string|int|array> $peers
+     */
+    private function moveToFolder(string|int|array $peers, int $folderId): mixed
+    {
+        return $this->invoke('folders.editPeerFolders', [
+            'folder_peers' => array_map(
+                fn ($peer): array => ['_' => 'inputFolderPeer', 'peer' => $this->inputPeerFor($peer), 'folder_id' => $folderId],
+                $this->userList($peers),
+            ),
+        ]);
+    }
+
     private function applyChatPhoto(string|int|array $peer, array $photo): mixed
     {
         $input = $this->inputPeerFor($peer);
@@ -327,7 +558,7 @@ trait ManagesChats
             return $this->invoke('channels.editPhoto', ['channel' => $peer, 'photo' => $photo]);
         }
 
-        return $this->invoke('messages.editChatPhoto', ['chat_id' => $input['chat_id'], 'photo' => $photo]);
+        return $this->invoke('messages.editChatPhoto', ['chat_id' => $this->basicChatId($input, __FUNCTION__), 'photo' => $photo]);
     }
 
     private function isChannelInput(array $input): bool
@@ -343,6 +574,18 @@ trait ManagesChats
         return $this->requireResolver()->resolveInputPeer($peer);
     }
 
+    /**
+     * The chat id of a basic group's input peer.
+     */
+    private function basicChatId(array $input, string $method): int
+    {
+        if (($input['_'] ?? '') !== 'inputPeerChat') {
+            throw new MTProtoException("{$method}() requires a group, supergroup or channel peer.");
+        }
+
+        return (int) $input['chat_id'];
+    }
+
     private function assertChannel(string|int|array $peer, string $method): void
     {
         if (!$this->isChannelInput($this->inputPeerFor($peer))) {
@@ -354,7 +597,7 @@ trait ManagesChats
     {
         $resolver = $this->getResolver();
         if ($resolver === null) {
-            throw new MTProtoException('Peer resolver unavailable — no peer database is configured.');
+            throw new MTProtoException('Peer resolver unavailable - no peer database is configured.');
         }
 
         return $resolver;

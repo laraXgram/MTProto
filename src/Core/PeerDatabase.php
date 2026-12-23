@@ -71,6 +71,7 @@ class PeerDatabase
             return;
         }
 
+        \LaraGram\MTProto\Store\EncryptedStore::refuseIfEncrypted($json, "peer database of session '{$this->storeKey}'");
         $data = json_decode($json, true);
         if (!is_array($data)) {
             return;
@@ -304,6 +305,17 @@ class PeerDatabase
 
     private function putEntry(int $id, array $entry): void
     {
+        // Most responses repeat peers we already hold - skip the re-index and
+        // the full re-serialisation on the next save(). The time of the last
+        // change is no change of its own.
+        if (isset($this->peers[$id])) {
+            $unchanged = $entry;
+            $unchanged['updated_at'] = $this->peers[$id]['updated_at'] ?? null;
+            if ($unchanged === $this->peers[$id]) {
+                return;
+            }
+        }
+
         if (isset($this->peers[$id])) {
             $old = $this->peers[$id];
             if (!empty($old['username'])) {

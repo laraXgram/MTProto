@@ -32,9 +32,18 @@ class UpdateFeed
     private array $listeners = [];
 
     /**
+     * Observers of the raw users/chats carried by update containers and differences.
+     * @var list<callable(array, array): void>
+     */
+    private array $entityListeners = [];
+
+    /**
      * Whether we are currently fetching difference (to avoid recursion).
      */
     private bool $fetchingDifference = false;
+
+    /** The pump stopped: handlers neither start nor retry any more. */
+    private bool $stopped = false;
 
     /**
      * Postponed updates while fetching difference.
@@ -69,12 +78,50 @@ class UpdateFeed
     }
 
     /**
+     * Stop handling updates: the pump stopped, as when the client disconnects.
+     * A handler that fails afterwards is not retried, so nothing keeps
+     * waiting on a connection that is gone.
+     */
+    public function stop(): void
+    {
+        $this->stopped = true;
+    }
+
+    /**
+     * Handle updates again after stop(): the pump started again.
+     */
+    public function resume(): void
+    {
+        $this->stopped = false;
+    }
+
+    /**
      * Run a handler in its own coroutine when a runtime is available.
      */
-    private function runHandler(callable $run): void
+    private function runHandler(callable $run, ?callable $retry = null): void
     {
+        if ($this->stopped) {
+            return;
+        }
+
         if ($this->runtime !== null && $this->runtime->isSupported() && $this->runtime->inCoroutine()) {
-            $this->runtime->spawn($run);
+            // An exception escaping a coroutine would take the whole process down.
+            $this->runtime->spawn(function () use ($run, $retry): void {
+                try {
+                    $run();
+                } catch (\Throwable $e) {
+                    if ($this->stopped) {
+                        return;
+                    }
+                    $this->logger?->warning('Update handler failed: ' . $e->getMessage() . ($retry !== null ? ' - retrying in 5s' : ''));
+                    if ($retry !== null) {
+                        $this->runtime->sleep(5.0);
+                        if (!$this->stopped) {
+                            $retry();
+                        }
+                    }
+                }
+            });
             return;
         }
 
@@ -83,12 +130,15 @@ class UpdateFeed
 
     public function scheduleFetchDifference(): void
     {
-        $this->runHandler(fn () => $this->fetchDifference());
+        $this->runHandler(fn () => $this->fetchDifference(), fn () => $this->scheduleFetchDifference());
     }
 
     private function scheduleFetchChannelDifference(int $channelId): void
     {
-        $this->runHandler(fn () => $this->fetchChannelDifference($channelId));
+        $this->runHandler(
+            fn () => $this->fetchChannelDifference($channelId),
+            fn () => $this->scheduleFetchChannelDifference($channelId),
+        );
     }
 
     /**
@@ -99,6 +149,17 @@ class UpdateFeed
     public function setUpdateHandler(callable $callback): void
     {
         $this->onUpdate = $callback;
+    }
+
+    /**
+     * Observe the full `users` and `chats` objects of every update container
+     * and difference, before their updates are dispatched.
+     *
+     * @param callable(array $users, array $chats): void $callback
+     */
+    public function onEntities(callable $callback): void
+    {
+        $this->entityListeners[] = $callback;
     }
 
     /**
@@ -642,6 +703,7 @@ class UpdateFeed
             'updateChannelMessageForwards' => $this->dispatchEvent('messageForwards', $wrapped),
             'updateMessageExtendedMedia' => $this->dispatchEvent('messageExtendedMedia', $wrapped),
             'updateTranscribedAudio' => $this->dispatchEvent('transcribedAudio', $wrapped),
+            'updateTranscribedAudioFile' => $this->dispatchEvent('transcribedAudioFile', $wrapped),
             'updateGeoLiveViewed' => $this->dispatchEvent('geoLiveViewed', $wrapped),
 
             'updateNewScheduledMessage' => $this->dispatchEvent('scheduledMessage', $wrapped),
@@ -786,6 +848,7 @@ class UpdateFeed
             // ── Forum Topics ───────────────────────────────────────────
             'updatePinnedForumTopic' => $this->dispatchEvent('pinnedForumTopic', $wrapped),
             'updatePinnedForumTopics' => $this->dispatchEvent('pinnedForumTopics', $wrapped),
+            'updateEditForumTopic' => $this->dispatchEvent('editedForumTopic', $wrapped),
 
             // ── Peers ──────────────────────────────────────────────────
             'updatePeerSettings' => $this->dispatchEvent('peerSettings', $wrapped),
@@ -830,6 +893,29 @@ class UpdateFeed
             'updateDeleteEphemeralMessages' => $this->dispatchEvent('deletedEphemeralMessages', $wrapped),
             'updateEphemeralBotCallbackQuery' => $this->dispatchEvent('ephemeralCallbackQuery', $wrapped),
             'updateBotStarsSubscription' => $this->dispatchEvent('botStarsSubscription', $wrapped),
+
+            // ── Wallet & TON Connect ──
+            'updateWalletState' => $this->dispatchEvent('walletState', $wrapped),
+            'updateSentWalletTransaction' => $this->dispatchEvent('walletTransaction', $wrapped),
+            'updateWalletGaslessInfo' => $this->dispatchEvent('walletGaslessInfo', $wrapped),
+            'updateWalletTonConnectSession' => $this->dispatchEvent('tonConnectSession', $wrapped),
+            'updateWalletTonConnectPendingDisconnect' => $this->dispatchEvent('tonConnectDisconnect', $wrapped),
+
+            // ── Widgets ──
+            'updateBotWidgetQuery',
+            'updateInlineBotWidgetQuery',
+            'updateBotWidgetCopyQuery',
+            'updateBotProfileWidgetQuery' => $this->dispatchEvent('widgetQuery', $wrapped),
+            'updateMessageWidgetData',
+            'updateBotProfileWidgetData' => $this->dispatchEvent('widgetData', $wrapped),
+            'updateBotProfileWidget' => $this->dispatchEvent('botProfileWidget', $wrapped),
+
+            // ── Newsfeed ──
+            'updateReadFeed' => $this->dispatchEvent('readFeed', $wrapped),
+            'updateForYouSettings' => $this->dispatchEvent('feedSettings', $wrapped),
+
+            // ── SIM binding ──
+            'updateSimBindState' => $this->dispatchEvent('simBindState', $wrapped),
 
             default => null,
         };
@@ -1158,6 +1244,10 @@ class UpdateFeed
      */
     private function cacheEntities(array $data): void
     {
+        foreach ($this->entityListeners as $listener) {
+            $listener($data['users'] ?? [], $data['chats'] ?? []);
+        }
+
         $peerDb = $this->client->getPeerDatabase();
         if ($peerDb === null) {
             return;

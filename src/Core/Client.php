@@ -13,8 +13,8 @@ use LaraGram\MTProto\Contracts\TransportInterface;
 use LaraGram\MTProto\Crypto\NativeCrypto;
 use LaraGram\MTProto\Driver\Sync\SyncConnection;
 use LaraGram\MTProto\Exceptions\MTProtoException;
-use LaraGram\MTProto\RPC\RPCHandler;
-use LaraGram\MTProto\RPC\MessagePump;
+use LaraGram\MTProto\Rpc\RPCHandler;
+use LaraGram\MTProto\Rpc\MessagePump;
 use LaraGram\MTProto\Runtime\Contracts\Runtime;
 use LaraGram\MTProto\Runtime\SwooleRuntime;
 use LaraGram\Filesystem\Filesystem;
@@ -34,6 +34,11 @@ use LaraGram\MTProto\Core\Concerns\HandlesStars;
 use LaraGram\MTProto\Core\Concerns\HandlesDrafts;
 use LaraGram\MTProto\Core\Concerns\DownloadsMedia;
 use LaraGram\MTProto\Core\Concerns\MessagingExtras;
+use LaraGram\MTProto\Entities\EntityParser;
+use LaraGram\MTProto\Core\Concerns\HandlesFeed;
+use LaraGram\MTProto\Core\Concerns\HandlesWallet;
+use LaraGram\MTProto\Core\Concerns\HandlesWidgets;
+use LaraGram\MTProto\Core\Concerns\InteractsWithBots;
 use LaraGram\MTProto\Core\Concerns\ManagesProfile;
 use LaraGram\MTProto\Core\Concerns\BotControls;
 use LaraGram\MTProto\Core\Concerns\PremiumFeatures;
@@ -70,9 +75,13 @@ class Client
     use HandlesSecretChats;
     use ManagesCommunities;
     use HandlesEphemeral;
+    use InteractsWithBots;
+    use HandlesFeed;
+    use HandlesWallet;
+    use HandlesWidgets;
 
-    public const VERSION = '1.0.0-dev';
-    public const LAYER = 228;
+    public const VERSION = '0.8.0';
+    public const LAYER = \LaraGram\MTProto\TL\SchemaSource::DEFAULT_LAYER;
 
     private ConnectionInterface $connection;
     private TransportInterface $transport;
@@ -83,8 +92,14 @@ class Client
     private SessionInterface $session;
     private ?RPCHandler $rpc = null;
     private ?MessagePump $pump = null;
+
+    /** @var callable(bool): void|null Handed to every pump; see {@see onConnectionState()}. */
+    private $connectionStateHandler = null;
     private ?TLParser $tlParser = null;
     private ?PeerDatabase $peerDb = null;
+
+    /** disconnect() was called: calls in flight are not retried. */
+    private bool $disconnectedByCaller = false;
     private ?\LaraGram\MTProto\Contracts\Store $peerStore = null;
     private ?\LaraGram\MTProto\Contracts\Store $sessionStore = null;
     private ?\LaraGram\MTProto\Contracts\Store $stateStore = null;
@@ -106,10 +121,12 @@ class Client
     private float $timeout = 10.0;
     private string $sessionDir = './sessions';
     private int $layer = self::LAYER;
+    private bool $splitUpdateState = false;
     private bool $floodSleep = true;
     private int $floodSleepLimit = 60;
     private int $maxRetries = 5;
     private bool $usePump = false;
+    private bool $primePeerCache = true;
     private bool $autoMigrate = true;
     private ?LoggerInterface $logger;
     private Filesystem $files;
@@ -127,6 +144,18 @@ class Client
     /** Lazily-built cross-DC connection pool (P3.3). */
     private ?ConnectionPool $pool = null;
 
+    /** Lazily-built per-DC media socket pool for parallel transfer. */
+    private ?MediaConnectionPool $mediaPool = null;
+
+    /** Portable session string (see {@see authString()} / {@see AuthString}), if given. */
+    private ?string $authString = null;
+
+    /** Encrypts session state at rest and decrypts encrypted auth strings, when a session key is set. */
+    private ?\LaraGram\Encryption\Encrypter $sessionEncrypter = null;
+
+    /** Exclusive lock on the session (see {@see lockSession()}). */
+    private ?\LaraGram\MTProto\Session\SessionLock $sessionLock = null;
+
     /**
      * @param int $apiId Telegram API ID
      * @param string $apiHash Telegram API Hash
@@ -136,10 +165,20 @@ class Client
      * @type bool $ipv6 Use IPv6
      * @type float $timeout Connection timeout
      * @type string $session_dir Directory for session files
-     * @type int $layer MTProto API layer (default Client::LAYER; must match compiled schema)
+     * @type int $layer MTProto API layer (default: the compiled layer, {@see compiledLayer()})
+     * @type bool $split_update_state Keep the update state of channels in records of their own in `state_store`, for a
+     *       store where writing a small record is cheap (default false)
      * @type bool $flood_sleep Auto-sleep & retry on FLOOD_WAIT (default true)
      * @type int $flood_sleep_limit Max FLOOD_WAIT seconds to wait before rethrowing (default 60)
+     * @type bool $prime_peer_cache Load the dialog list into the peer cache when the pump starts (default true)
+     * @type PeerDatabase $peer_database The peer cache to use instead of one kept in the session directory
      * @type int $max_retries Max retries for transient/migrate errors (default 5)
+     * @type array $dc_addresses Per-DC endpoint overrides: [dcId => 'host:port'|[host, port]]
+     * @type bool $media Connect to the DC's media-only endpoint when known (media sockets)
+     * @type bool $lock Hold an exclusive per-session lock while connected (default true)
+     * @type float $lock_wait Seconds to wait for another process to release the session (default 5)
+     * @type string $auth_string Portable session string to log in with (see {@see authString()})
+     * @type string $session_key Encrypt session state at rest (and decrypt encrypted auth strings)
      * @type ConnectionInterface $connection Custom connection driver
      * @type TransportInterface $transport Custom transport
      * @type CryptoInterface $crypto Custom crypto
@@ -164,18 +203,22 @@ class Client
         $this->ipv6 = $options['ipv6'] ?? false;
         $this->timeout = $options['timeout'] ?? 10.0;
         $this->sessionDir = $options['session_dir'] ?? './sessions';
-        $this->layer = (int)($options['layer'] ?? self::LAYER);
+        $this->layer = (int)($options['layer'] ?? self::compiledLayer());
+        $this->splitUpdateState = (bool)($options['split_update_state'] ?? false);
         $this->floodSleep = (bool)($options['flood_sleep'] ?? true);
         $this->floodSleepLimit = (int)($options['flood_sleep_limit'] ?? 60);
         $this->maxRetries = (int)($options['max_retries'] ?? 5);
         $this->usePump = (bool)($options['use_pump'] ?? false);
+        $this->primePeerCache = (bool)($options['prime_peer_cache'] ?? true);
         $this->autoMigrate = (bool)($options['auto_migrate'] ?? true);
         $this->logger = $options['logger'] ?? $this->resolveDefaultLogger();
         $this->files = $options['files'] ?? new Filesystem();
         $this->runtime = $options['runtime'] ?? null;
 
         $this->transport = $options['transport'] ?? new AbridgedTransport();
-        $this->crypto = $options['crypto'] ?? new NativeCrypto();
+        $this->crypto = $options['crypto'] ?? (\LaraGram\MTProto\Crypto\FfiIgeCrypto::isSupported()
+            ? new \LaraGram\MTProto\Crypto\FfiIgeCrypto()
+            : new NativeCrypto());
         $this->obfuscated = (bool)($options['obfuscated'] ?? false);
         $this->protocolTag = (string)($options['protocol_tag'] ?? ObfuscatedConnection::TAG_ABRIDGED);
         $this->proxy = ($options['proxy'] ?? null) instanceof ProxySettings ? $options['proxy'] : null;
@@ -188,6 +231,16 @@ class Client
         $this->stateStore = ($options['state_store'] ?? null) instanceof \LaraGram\MTProto\Contracts\Store
             ? $options['state_store']
             : null;
+        $this->authString = is_string($options['auth_string'] ?? null) && $options['auth_string'] !== ''
+            ? $options['auth_string']
+            : null;
+
+        if (is_string($options['session_key'] ?? null) && $options['session_key'] !== '') {
+            $this->sessionEncrypter = \LaraGram\MTProto\Store\EncryptedStore::encrypter($options['session_key']);
+            $this->peerStore = $this->encryptStore($this->peerStore, '.peers');
+            $this->sessionStore = $this->encryptStore($this->sessionStore, '.session');
+            $this->stateStore = $this->encryptStore($this->stateStore, '_updates.json');
+        }
 
         if ($this->proxy !== null) {
             $this->obfuscated = true;
@@ -243,11 +296,22 @@ class Client
         if ($this->connected) {
             $this->disconnect();
         }
+        $this->disconnectedByCaller = false;
 
         $this->sessionName = $sessionName;
         $this->freshAuthKey = false;
 
         $this->files->ensureDirectoryExists($this->sessionDir, 0700);
+
+        if (($this->options['lock'] ?? true) !== false) {
+            $this->sessionLock?->release();
+            $this->sessionLock = \LaraGram\MTProto\Session\SessionLock::acquire(
+                $this->sessionDir,
+                $sessionName,
+                (float) ($this->options['lock_wait'] ?? 5.0),
+            );
+        }
+
         $this->session = $this->makeSession($sessionName);
 
         $storedDc = $this->session->getDcId();
@@ -255,7 +319,9 @@ class Client
             $this->dcId = $storedDc;
         }
 
-        $this->peerDb = new PeerDatabase($this->sessionDir, $sessionName, $this->files, $this->peerStore);
+        $this->peerDb = ($this->options['peer_database'] ?? null) instanceof PeerDatabase
+            ? $this->options['peer_database']
+            : new PeerDatabase($this->sessionDir, $sessionName, $this->files, $this->peerStore);
 
         $this->connectTcp();
 
@@ -275,6 +341,7 @@ class Client
      */
     public function disconnect(): void
     {
+        $this->disconnectedByCaller = true;
         if (!$this->connected) {
             return;
         }
@@ -296,6 +363,10 @@ class Client
         } catch (\Throwable) {
         }
         try {
+            $this->mediaPool?->closeAll();
+        } catch (\Throwable) {
+        }
+        try {
             $this->connection->disconnect();
         } catch (\Throwable) {
         }
@@ -306,6 +377,9 @@ class Client
         $this->paramPreprocessor = null;
         $this->resetNamespaces();
         $this->connected = false;
+
+        $this->sessionLock?->release();
+        $this->sessionLock = null;
     }
 
     /**
@@ -375,6 +449,25 @@ class Client
     }
 
     /**
+     * Per-DC media socket pool for parallel file transfer, lazily created.
+     */
+    public function mediaPool(): MediaConnectionPool
+    {
+        return $this->mediaPool ??= new MediaConnectionPool($this, (array)($this->options['transfer'] ?? []));
+    }
+
+    /**
+     * Return up to $want pump-enabled sockets to $dcId for parallel transfer.
+     * Must be called from inside a coroutine container.
+     *
+     * @return list<self>
+     */
+    public function mediaSockets(int $dcId, ?int $want = null): array
+    {
+        return $this->mediaPool()->sockets($dcId, $want);
+    }
+
+    /**
      * True when the current session's auth key was freshly generated during the
      * last connect (rather than loaded from storage). The pool uses this to
      * decide whether a secondary DC still needs an `auth.importAuthorization`.
@@ -399,8 +492,10 @@ class Client
 
     /**
      * Mint a sibling client bound to a different DC, for the connection pool.
+     *
+     * @param array $overrides Option overrides applied last (e.g. use_pump).
      */
-    public function cloneForDc(int $dcId): self
+    public function cloneForDc(int $dcId, array $overrides = []): self
     {
         $opts = $this->options;
 
@@ -422,6 +517,49 @@ class Client
         $opts['session_store'] = new \LaraGram\MTProto\Store\ArrayStore();
 
         $opts['auto_migrate'] = false;
+        $opts['lock'] = false;
+
+        return new self($this->apiId, $this->apiHash, array_merge($opts, $overrides));
+    }
+
+    /**
+     * Mint a pump-enabled sibling that reuses a DC's existing auth key on its own
+     * TCP socket - a "media socket" for parallel file transfer. The store
+     * is pre-seeded with the shared auth key/salt so {@see connect()} skips the
+     * handshake; the session_id is deliberately omitted so each socket gets its
+     * own (distinct seqno space over the shared key).
+     */
+    public function cloneForMedia(int $dcId, string $authKey, ?string $serverSalt, int $timeDelta): self
+    {
+        $opts = $this->options;
+
+        $opts['dc_id'] = $dcId;
+        unset($opts['connection']);
+        $opts['transport'] = clone $this->transport;
+        $opts['crypto'] = clone $this->crypto;
+        $opts['obfuscated'] = $this->obfuscated;
+        $opts['protocol_tag'] = $this->protocolTag;
+        $opts['proxy'] = $this->proxy;
+        $opts['device'] = $this->deviceProfile;
+        $opts['rate_limiter'] = $this->rateLimiter;
+        $opts['human_pacer'] = $this->humanPacer;
+        $opts['runtime'] = $this->runtime;
+        $opts['logger'] = $this->logger;
+        $opts['files'] = $this->files;
+        $opts['session_dir'] = $this->sessionDir;
+        $opts['use_pump'] = true;
+        $opts['auto_migrate'] = false;
+        $opts['media'] = true;
+        $opts['lock'] = false;
+
+        $store = new \LaraGram\MTProto\Store\ArrayStore();
+        $store->put('media', json_encode([
+            'auth_key' => base64_encode($authKey),
+            'server_salt' => $serverSalt !== null ? base64_encode($serverSalt) : null,
+            'dc_id' => $dcId,
+            'time_delta' => $timeDelta,
+        ]));
+        $opts['session_store'] = $store;
 
         return new self($this->apiId, $this->apiHash, $opts);
     }
@@ -469,7 +607,7 @@ class Client
      */
     public function primePeerCache(int $limit = 100): void
     {
-        if ($this->peerDb === null) {
+        if ($this->peerDb === null || !$this->primePeerCache) {
             return;
         }
 
@@ -487,10 +625,9 @@ class Client
     }
 
     /**
-     * Low-level invoke - no parameter preprocessing, no peer caching.
+     * Upload a local file and return its input file for media requests.
      *
      * @param callable|null $progress
-     * @internal
      */
     public function uploadFile(string $path, ?string $fileName = null, ?callable $progress = null): array
     {
@@ -509,7 +646,7 @@ class Client
 
     /**
      * Send an uploaded photo. Extra `messages.sendMedia` params (parse_mode,
-     * reply_to_msg_id, reply_markup, silent, …) pass through $params.
+     * reply_to, reply_markup, silent, …) pass through $params.
      */
     public function sendPhoto(string|int|array $peer, string $path, ?string $message = null, array $params = []): mixed
     {
@@ -602,6 +739,76 @@ class Client
         return $this->sendUploadedMedia($peer, $media, $message, $params);
     }
 
+    /**
+     * Send an uploaded sticker (.webp, animated .tgs or video .webm). Recognised
+     * $params: emoji (the sticker's alt emoji).
+     */
+    public function sendSticker(string|int|array $peer, string $path, array $params = []): mixed
+    {
+        $name = $this->files->basename($path);
+        $emoji = (string)($params['emoji'] ?? '');
+        unset($params['emoji'], $params['file_name']);
+
+        $mime = match (strtolower($this->files->extension($path))) {
+            'tgs' => 'application/x-tgsticker',
+            'webm' => 'video/webm',
+            default => 'image/webp',
+        };
+
+        $media = InputMedia::uploadedDocument(
+            $this->uploadFile($path, $name),
+            $mime,
+            [
+                ['_' => 'documentAttributeSticker', 'alt' => $emoji, 'stickerset' => ['_' => 'inputStickerSetEmpty']],
+                InputMedia::attrFilename($name),
+            ],
+        );
+
+        return $this->sendUploadedMedia($peer, $media, null, $params);
+    }
+
+    /**
+     * Send an uploaded animation (GIF or silent MP4). Recognised $params:
+     * duration, w, h.
+     */
+    public function sendAnimation(string|int|array $peer, string $path, ?string $message = null, array $params = []): mixed
+    {
+        $name = $params['file_name'] ?? $this->files->basename($path);
+        $duration = (int)($params['duration'] ?? 0);
+        $w = (int)($params['w'] ?? 0);
+        $h = (int)($params['h'] ?? 0);
+        unset($params['file_name'], $params['duration'], $params['w'], $params['h']);
+
+        $mime = $this->guessMimeType($path) ?: 'video/mp4';
+        $attributes = [InputMedia::attrAnimated(), InputMedia::attrFilename($name)];
+        if ($mime !== 'image/gif') {
+            array_unshift($attributes, InputMedia::attrVideo($duration, $w, $h));
+        }
+
+        $media = InputMedia::uploadedDocument($this->uploadFile($path, $name), $mime, $attributes);
+
+        return $this->sendUploadedMedia($peer, $media, $message, $params);
+    }
+
+    /**
+     * Send an uploaded round video message (square MP4). Recognised $params:
+     * duration, length (the side in pixels).
+     */
+    public function sendVideoNote(string|int|array $peer, string $path, array $params = []): mixed
+    {
+        $duration = (int)($params['duration'] ?? 0);
+        $length = (int)($params['length'] ?? 0);
+        unset($params['duration'], $params['length'], $params['file_name']);
+
+        $media = InputMedia::uploadedDocument(
+            $this->uploadFile($path),
+            'video/mp4',
+            [InputMedia::attrVideo($duration, $length, $length, roundMessage: true)],
+        );
+
+        return $this->sendUploadedMedia($peer, $media, null, $params);
+    }
+
     public function sendLocation(string|int|array $peer, float $lat, float $long, array $params = []): mixed
     {
         if (isset($params['period'])) {
@@ -674,7 +881,16 @@ class Client
             isset($params['solution']) ? (string)$params['solution'] : null,
             isset($params['close_period']) ? (int)$params['close_period'] : null,
         );
-        foreach (['multiple_choice', 'public_voters', 'correct_answers', 'solution', 'close_period'] as $k) {
+        foreach (['open_answers', 'revoting_disabled', 'shuffle_answers', 'hide_results_until_close', 'subscribers_only'] as $flag) {
+            if (!empty($params[$flag])) {
+                $media['poll'][$flag] = true;
+            }
+            unset($params[$flag]);
+        }
+        if (isset($params['close_date'])) {
+            $media['poll']['close_date'] = (int)$params['close_date'];
+        }
+        foreach (['multiple_choice', 'public_voters', 'correct_answers', 'solution', 'close_period', 'close_date'] as $k) {
             unset($params[$k]);
         }
 
@@ -715,7 +931,7 @@ class Client
      */
     public function fileId(array $media): string
     {
-        // Accept a whole message — dig out its .media for convenience.
+        // Accept a whole message - dig out its .media for convenience.
         if (($media['_'] ?? '') === 'message' && isset($media['media']) && is_array($media['media'])) {
             $media = $media['media'];
         }
@@ -733,6 +949,8 @@ class Client
         }
 
         $inputPeer = is_array($peer) ? $peer : ($this->getResolver()?->resolveInputPeer($peer) ?? $peer);
+        $albumParseMode = $params['parse_mode'] ?? null;
+        unset($params['parse_mode']);
         $multiMedia = [];
 
         foreach ($items as $item) {
@@ -743,18 +961,44 @@ class Client
                 $media = $this->toResendableMedia($uploaded);
             }
 
-            $multiMedia[] = [
-                '_' => 'inputSingleMedia',
-                'media' => $media,
-                'random_id' => random_int(PHP_INT_MIN, PHP_INT_MAX),
-                'message' => $caption ?? '',
-            ];
+            $multiMedia[] = $this->albumEntry($media, $caption, is_array($item) ? $item : [], $albumParseMode);
         }
 
         return $this->invoke('messages.sendMultiMedia', array_merge([
             'peer' => $inputPeer,
             'multi_media' => $multiMedia,
         ], $params));
+    }
+
+    /**
+     * Build one `inputSingleMedia`, formatting its caption. An item's own
+     * `entities` or `parse_mode` win over the album's `parse_mode`.
+     */
+    private function albumEntry(array $media, ?string $caption, array $item, ?string $albumParseMode): array
+    {
+        $entry = [
+            '_' => 'inputSingleMedia',
+            'media' => $media,
+            'random_id' => random_int(PHP_INT_MIN, PHP_INT_MAX),
+            'message' => $caption ?? '',
+        ];
+
+        if (!empty($item['entities'])) {
+            $entry['entities'] = $item['entities'];
+
+            return $entry;
+        }
+
+        $parseMode = $item['parse_mode'] ?? $albumParseMode;
+        if ($caption !== null && $parseMode !== null) {
+            $parsed = (new EntityParser())->parse($caption, $parseMode);
+            $entry['message'] = $parsed['text'];
+            if ($parsed['entities'] !== []) {
+                $entry['entities'] = $parsed['entities'];
+            }
+        }
+
+        return $entry;
     }
 
     /**
@@ -777,16 +1021,17 @@ class Client
             return [FileId::toInputMedia((string)$item['file_id']), $caption];
         }
         if (isset($item['path'])) {
-            return [$this->autoInputMedia((string)$item['path'], (string)($item['type'] ?? '')), $caption];
+            return [$this->autoInputMedia((string)$item['path'], (string)($item['type'] ?? ''), $item), $caption];
         }
 
         throw new MTProtoException('Album item needs one of: path, file_id, media');
     }
 
     /**
-     * Upload a path and wrap it as a photo or document InputMedia by type/mime.
+     * Upload a path and wrap it as photo, video, audio or document InputMedia
+     * by type/mime. `$options` supplies duration, w, h, title and performer.
      */
-    private function autoInputMedia(string $path, string $type = ''): array
+    private function autoInputMedia(string $path, string $type = '', array $options = []): array
     {
         $mime = $this->guessMimeType($path);
         $isPhoto = $type === 'photo' || ($type === '' && str_starts_with($mime, 'image/') && $mime !== 'image/webp');
@@ -796,11 +1041,27 @@ class Client
         }
 
         $name = $this->files->basename($path);
+        $attributes = [InputMedia::attrFilename($name)];
+
+        if ($type === 'video' || ($type === '' && str_starts_with($mime, 'video/'))) {
+            array_unshift($attributes, InputMedia::attrVideo(
+                (int)($options['duration'] ?? 0),
+                (int)($options['w'] ?? 0),
+                (int)($options['h'] ?? 0),
+                supportsStreaming: true,
+            ));
+        } elseif ($type === 'audio' || ($type === '' && str_starts_with($mime, 'audio/'))) {
+            array_unshift($attributes, InputMedia::attrAudio(
+                (int)($options['duration'] ?? 0),
+                $options['title'] ?? null,
+                $options['performer'] ?? null,
+            ));
+        }
 
         return InputMedia::uploadedDocument(
             $this->uploadFile($path, $name),
             $mime ?: 'application/octet-stream',
-            [InputMedia::attrFilename($name)],
+            $attributes,
         );
     }
 
@@ -844,6 +1105,30 @@ class Client
         return 'application/octet-stream';
     }
 
+    /**
+     * Single-shot call for file transfer parts: no rate limiting, parameter
+     * preprocessing, peer caching or retries - every failure is thrown so the
+     * transfer engine ({@see \LaraGram\MTProto\Transfer\ParallelTransfer}) can
+     * decide how to retry (another socket, the server's flood wait, ...).
+     *
+     * @internal
+     */
+    public function invokeTransfer(string $method, array $params): mixed
+    {
+        $this->ensureConnected();
+
+        $result = ($this->pump !== null && $this->pump->isRunning())
+            ? $this->pump->invoke($method, $params)
+            : $this->getRpc()->invoke($method, $params);
+
+        if (is_array($result) && isset($result['_'])) {
+            if ($result['_'] === 'boolTrue') return true;
+            if ($result['_'] === 'boolFalse') return false;
+        }
+
+        return $result;
+    }
+
     public function invokeRaw(string $method, array $params = []): mixed
     {
         $this->ensureConnected();
@@ -877,7 +1162,7 @@ class Client
                 if ($wait !== null) {
                     if ($this->floodSleep && $wait <= $this->floodSleepLimit) {
                         $jitter = mt_rand(0, 1000) / 1000.0;
-                        $this->logger?->info("{$method}: flood wait {$wait}s — sleeping then retrying");
+                        $this->logger?->info("{$method}: flood wait {$wait}s - sleeping then retrying");
                         $this->backoffSleep($wait + $jitter);
                         continue;
                     }
@@ -888,20 +1173,21 @@ class Client
                     if (++$retries > $this->maxRetries) {
                         throw $e;
                     }
-                    $this->logger?->warning("{$method}: AUTH_KEY_DUPLICATED — regenerating session");
+                    $this->logger?->warning("{$method}: AUTH_KEY_DUPLICATED - regenerating session");
                     $this->session->regenerateSessionId();
                     $this->reconnect();
                     continue;
                 }
 
                 if ($this->isTransientError($e)) {
-                    if (++$retries > $this->maxRetries) {
+                    // a connection closed on purpose is not coming back
+                    if ($this->disconnectedByCaller || ++$retries > $this->maxRetries) {
                         throw $e;
                     }
 
                     $base = min(2 ** ($retries - 1), 8);
                     $delay = $base / 2 + (mt_rand(0, 1000) / 1000.0) * ($base / 2);
-                    $this->logger?->warning("{$method}: transient error '{$message}' — retry {$retries}/{$this->maxRetries} in " . round($delay, 2) . 's');
+                    $this->logger?->warning("{$method}: transient error '{$message}' - retry {$retries}/{$this->maxRetries} in " . round($delay, 2) . 's');
                     $this->backoffSleep($delay);
                     continue;
                 }
@@ -974,6 +1260,11 @@ class Client
 
     public function getResolver(): ?PeerResolver
     {
+        if ($this->peerResolver === null && $this->peerDb !== null) {
+            $this->ensureTlParser();
+            $this->peerResolver = new PeerResolver($this->peerDb, $this);
+        }
+
         return $this->peerResolver;
     }
 
@@ -1012,17 +1303,132 @@ class Client
         return $this->stateStore;
     }
 
+    /**
+     * Whether the update state of channels is stored apart from the common one.
+     */
+    public function splitsUpdateState(): bool
+    {
+        return $this->splitUpdateState;
+    }
+
+    /**
+     * Wrap a state store (or the default file store for it) so its values are
+     * encrypted at rest.
+     */
+    private function encryptStore(?\LaraGram\MTProto\Contracts\Store $store, string $extension): \LaraGram\MTProto\Contracts\Store
+    {
+        if ($store instanceof \LaraGram\MTProto\Store\EncryptedStore) {
+            return $store;
+        }
+
+        return new \LaraGram\MTProto\Store\EncryptedStore(
+            $store ?? new \LaraGram\MTProto\Store\FileStore($this->sessionDir, $extension, $this->files),
+            $this->sessionEncrypter,
+        );
+    }
+
     private function makeSession(string $name): SessionInterface
     {
+        $session = $this->sessionStore !== null
+            ? new \LaraGram\MTProto\Session\StoreSession($name, $this->sessionStore)
+            : new FileSession($name, $this->sessionDir, $this->files);
+
+        if ($this->authString !== null) {
+            $this->seedSessionFromAuthString($session);
+        }
+
+        return $session;
+    }
+
+    /**
+     * Seed the session from the auth string, skipping the DH handshake and any
+     * login call on connect(). The string is the source of truth for its own
+     * DC: a stored key for that DC that differs from it (the string was
+     * replaced) is overwritten; a key on another DC (a later DC migration) is kept.
+     */
+    private function seedSessionFromAuthString(SessionInterface $session): void
+    {
+        $decoded = \LaraGram\MTProto\Session\AuthString::decode($this->authString, $this->sessionEncrypter);
+        $stored = $session->getAuthKey();
+
+        if ($stored === $decoded->authKey || ($stored !== null && $session->getDcId() !== $decoded->dcId)) {
+            return;
+        }
+
+        $session->setAuthKey($decoded->authKey);
+        if ($decoded->serverSalt !== null) {
+            $session->setServerSalt($decoded->serverSalt);
+        }
+        $session->setDcId($decoded->dcId);
+        $session->setTimeDelta($decoded->timeDelta);
+    }
+
+    /**
+     * Open a session's stored state through the configured (possibly encrypted)
+     * stores - no network, no lock. For tools that read or write a session
+     * while it is offline or owned by another process.
+     */
+    public function openSession(string $name): SessionInterface
+    {
+        $this->files->ensureDirectoryExists($this->sessionDir, 0700);
+
         return $this->sessionStore !== null
             ? new \LaraGram\MTProto\Session\StoreSession($name, $this->sessionStore)
             : new FileSession($name, $this->sessionDir, $this->files);
     }
 
+    /**
+     * The key session state is encrypted with, if any.
+     */
+    public function getSessionEncrypter(): ?\LaraGram\Encryption\Encrypter
+    {
+        return $this->sessionEncrypter;
+    }
+
+    /**
+     * Export the current session as a portable single-line string - hand it to
+     * the `auth_string` option (or CLIENT_AUTH_STRING) of a later client to skip
+     * the DH handshake and any login entirely.
+     *
+     * @param string $format `laragram` (default), `telethon` or `pyrogram`
+     * @param \LaraGram\Encryption\Encrypter|null $encrypter encrypt the LaraGram
+     *        format (defaults to the client's session key when `$encrypt` is true)
+     */
+    public function authString(string $format = 'laragram', bool $encrypt = false, ?\LaraGram\Encryption\Encrypter $encrypter = null): string
+    {
+        $authKey = $this->session->getAuthKey();
+        if ($authKey === null) {
+            throw new MTProtoException('No auth key on this session yet - connect() and authenticate first.');
+        }
+
+        $encrypter ??= $encrypt ? $this->sessionEncrypter : null;
+        if ($encrypt && $encrypter === null) {
+            throw new MTProtoException('Encrypting an auth string needs a session key (the session_key option / CLIENT_SESSION_KEY).');
+        }
+
+        $me = [];
+        if ($this->connected) {
+            try {
+                $me = $this->getMe();
+            } catch (\Throwable) {
+                // Not authorized yet (or offline) - export without the user id.
+            }
+        }
+
+        return (new \LaraGram\MTProto\Session\AuthString(
+            dcId: $this->session->getDcId(),
+            authKey: $authKey,
+            userId: isset($me['id']) ? (int) $me['id'] : null,
+            isBot: !empty($me['bot']),
+            testMode: $this->testMode,
+            apiId: $this->apiId,
+        ))->encode($format, $encrypter);
+    }
+
     private function ensureConnected(): void
     {
         if (!$this->connected) {
-            throw new MTProtoException('Not connected — call connect() first');
+            throw new MTProtoException('Not connected - call connect() first');
         }
     }
 
@@ -1035,7 +1441,7 @@ class Client
             }
         }
 
-        return null;
+        return \LaraGram\MTProto\Support\StderrLogger::fromEnvironment();
     }
 
     /**
@@ -1139,6 +1545,10 @@ class Client
                      'WORKER_BUSY_TOO_LONG_RETRY',
                      'INTERNAL_SERVER_ERROR',
                      'Timeout waiting for response',
+                     'TRANSPORT_FLOOD',
+                     'Failed to send data',
+                     'Pump stopped',
+                     'Not connected to server',
                  ] as $needle) {
             if (str_contains($message, $needle)) {
                 return true;
@@ -1159,7 +1569,7 @@ class Client
 
         $this->ensureTlParser();
 
-        $this->peerResolver = new PeerResolver($this->peerDb, $this);
+        $this->peerResolver ??= new PeerResolver($this->peerDb, $this);
         $this->paramPreprocessor = new ParamPreprocessor($this->peerResolver, $this->tlParser);
 
         return $this->paramPreprocessor;
@@ -1198,22 +1608,22 @@ class Client
     }
 
     /**
-     * Parse the MTProto + API TL schemas once into the shared TLParser.
+     * Attach the process-wide TL schema (parsed once, shared by every client).
      */
     private function ensureTlParser(): void
     {
-        if ($this->tlParser !== null) {
-            return;
-        }
+        $this->tlParser ??= TLParser::shared();
+    }
 
-        $this->tlParser = new TLParser($this->files);
-        $schemasDir = __DIR__ . '/../TL/schemas';
-        foreach (['mtproto_api.tl', 'telegram_api.tl', 'mtproto_ext.tl'] as $file) {
-            $path = $schemasDir . '/' . $file;
-            if (file_exists($path)) {
-                $this->tlParser->parseFile($path);
-            }
-        }
+    /**
+     * The API layer the Generated classes were compiled for - the layer sent
+     * in invokeWithLayer unless a client is given an explicit `layer` option.
+     */
+    public static function compiledLayer(): int
+    {
+        return class_exists(\LaraGram\MTProto\Generated\Layer::class)
+            ? \LaraGram\MTProto\Generated\Layer::VERSION
+            : self::LAYER;
     }
 
     /**
@@ -1245,8 +1655,22 @@ class Client
             $this->pump->setDeviceProfile($this->deviceProfile);
         }
         $this->pump->setReconnector(fn(): ConnectionInterface => $this->reconnectForPump());
+        $this->pump->setConnectionStateHandler($this->connectionStateHandler);
 
         return $this->pump;
+    }
+
+    /**
+     * Be told when the pump's link drops (false) and when a reconnect restores
+     * it (true), instead of polling the connection. The handler survives the
+     * pump being rebuilt and must return immediately.
+     *
+     * @param callable(bool): void|null $handler
+     */
+    public function onConnectionState(?callable $handler): void
+    {
+        $this->connectionStateHandler = $handler;
+        $this->pump?->setConnectionStateHandler($handler);
     }
 
     /**
@@ -1259,21 +1683,26 @@ class Client
 
         $pump = $this->getPump();
         $pump->start();
-        $pump->initializeConnection();
+        DcOptions::remember($pump->initializeConnection(), $this->testMode);
 
         return $pump;
     }
 
     /**
      * Reconnect strategy handed to the pump: open a fresh TCP socket to the
-     * current DC (reusing the existing auth key), reset the session id so the
-     * seqno restarts, and return the new connection for the reader to adopt.
+     * current DC (reusing the existing auth key) and return it for the reader
+     * to adopt. The MTProto session (id, seqno, salt) survives TCP reconnects,
+     * so the server can redeliver answers to calls sent on the old socket.
      */
     private function reconnectForPump(): ConnectionInterface
     {
+        try {
+            $this->connection->disconnect();
+        } catch (\Throwable) {
+        }
+
         $this->connection = $this->makeConnection();
         $this->connectTcp();
-        $this->session->regenerateSessionId();
 
         return $this->connection;
     }
@@ -1286,8 +1715,19 @@ class Client
         if ($this->proxy !== null) {
             $this->connection->connect($this->proxy->host(), $this->proxy->port(), $this->timeout);
         } else {
-            $addr = DataCenter::getAddress($this->dcId, $this->testMode, $this->ipv6);
-            $this->connection->connect($addr, DataCenter::DEFAULT_PORT, $this->timeout);
+            [$host, $port] = $this->endpoint($this->dcId);
+            try {
+                $this->connection->connect($host, $port, $this->timeout);
+            } catch (\Throwable $e) {
+                $fallback = [DataCenter::getAddress($this->dcId, $this->testMode, $this->ipv6), DataCenter::DEFAULT_PORT];
+                if ([$host, $port] === $fallback || isset($this->options['dc_addresses'][$this->dcId])) {
+                    throw $e;
+                }
+                // A media-only endpoint may be unreachable from here - use the main one.
+                $this->logger?->warning("DC{$this->dcId} media endpoint {$host}:{$port} failed ({$e->getMessage()}); using the default address");
+                $this->connection = $this->makeConnection();
+                $this->connection->connect($fallback[0], $fallback[1], $this->timeout);
+            }
         }
 
         if (!$this->obfuscated) {
@@ -1296,6 +1736,38 @@ class Client
                 $this->connection->send($init);
             }
         }
+    }
+
+    /**
+     * Host and port for a DC: an explicit `dc_addresses` override
+     * (`[dcId => 'host:port']` or `[dcId => [host, port]]`), else the built-in address.
+     *
+     * @return array{0: string, 1: int}
+     */
+    private function endpoint(int $dcId): array
+    {
+        $override = $this->options['dc_addresses'][$dcId] ?? null;
+
+        if (is_array($override) && isset($override[0])) {
+            return [(string)$override[0], (int)($override[1] ?? DataCenter::DEFAULT_PORT)];
+        }
+
+        if (is_string($override) && $override !== '') {
+            $port = DataCenter::DEFAULT_PORT;
+            if (preg_match('/^\[?(.+?)\]?:(\d+)$/', $override, $m)) {
+                [$override, $port] = [$m[1], (int)$m[2]];
+            }
+
+            return [$override, $port];
+        }
+
+        // Media sockets use the DC's media-only endpoint, like official clients.
+        if (!empty($this->options['media'])
+            && ($media = DcOptions::media($dcId, $this->testMode, $this->ipv6, $this->obfuscated)) !== null) {
+            return $media;
+        }
+
+        return [DataCenter::getAddress($dcId, $this->testMode, $this->ipv6), DataCenter::DEFAULT_PORT];
     }
 
     /**
@@ -1316,6 +1788,23 @@ class Client
         $this->session->setServerSalt($result['server_salt']);
         $this->session->setDcId($this->dcId);
         $this->session->setTimeDelta($result['time_delta']);
+    }
+
+    /**
+     * Keep secrets (API hash, auth string, session key, auth key) out of
+     * var_dump()/print_r()/dump() output.
+     */
+    public function __debugInfo(): array
+    {
+        return [
+            'api_id' => $this->apiId,
+            'dc_id' => $this->dcId,
+            'session' => $this->sessionName,
+            'connected' => $this->connected,
+            'layer' => $this->layer,
+            'pump' => $this->pump?->isRunning() ?? false,
+            'encrypted_state' => $this->sessionEncrypter !== null,
+        ];
     }
 
     public function __destruct()

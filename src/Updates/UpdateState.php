@@ -10,17 +10,26 @@ use LaraGram\MTProto\Store\FileStore;
 
 class UpdateState
 {
+    /** Records the channel pts are spread over when they are stored apart. */
+    private const CHANNEL_SHARDS = 64;
+
     /** Common message-box state */
     private int $pts = 0;
     private int $qts = 0;
     private int $date = 0;
     private int $seq = 0;
 
-    /** Per-channel pts: channel_id -> pts */
+    /** @var array<int, array<int, int>> Per-channel pts: shard -> channel_id -> pts */
     private array $channelPts = [];
 
     /** Whether this state has been initialised from the server */
     private bool $initialised = false;
+
+    /** The common state as it was last saved, null when it has to be written anyway. */
+    private ?array $saved = null;
+
+    /** @var array<int, true> shards with a channel pts that is not saved yet */
+    private array $changedShards = [];
 
     /** Backing blob store and the key this state lives under. */
     private Store $store;
@@ -28,12 +37,15 @@ class UpdateState
 
     /**
      * @param Store|null $store
+     * @param bool $splitChannels store the channel pts apart from the common state, in several records, so an
+     *        update doesn't write those of every channel again: for a store where writing a small record is cheap
      */
     public function __construct(
         string                           $sessionDir,
         string                           $sessionName,
         ?\LaraGram\Filesystem\Filesystem $files = null,
         ?Store                           $store = null,
+        private readonly bool            $splitChannels = false,
     )
     {
         $this->store = $store ?? new FileStore($sessionDir, '_updates.json', $files);
@@ -105,17 +117,27 @@ class UpdateState
 
     public function getChannelPts(int $channelId): int
     {
-        return $this->channelPts[$channelId] ?? 0;
+        return $this->channelPts[$channelId % self::CHANNEL_SHARDS][$channelId] ?? 0;
     }
 
     public function setChannelPts(int $channelId, int $pts): void
     {
-        $this->channelPts[$channelId] = $pts;
+        $shard = $channelId % self::CHANNEL_SHARDS;
+        if (($this->channelPts[$shard][$channelId] ?? null) === $pts) {
+            return;
+        }
+        $this->channelPts[$shard][$channelId] = $pts;
+        $this->changedShards[$shard] = true;
     }
 
     public function getAllChannelPts(): array
     {
-        return $this->channelPts;
+        $all = [];
+        foreach ($this->channelPts as $pts) {
+            $all += $pts;
+        }
+
+        return $all;
     }
 
     /**
@@ -169,19 +191,70 @@ class UpdateState
         return ($current + $ptsCount) - $newPts;
     }
 
+    /**
+     * Store what changed since the state was last saved.
+     */
     public function save(): void
     {
-        $data = [
-            'pts' => $this->pts,
-            'qts' => $this->qts,
-            'date' => $this->date,
-            'seq' => $this->seq,
-            'initialised' => $this->initialised,
-            'channel_pts' => $this->channelPts,
-            'updated_at' => time(),
-        ];
+        $data = $this->toArray() + ['initialised' => $this->initialised];
+        $commonChanged = $data !== $this->saved;
+        if (!$commonChanged && $this->changedShards === []) {
+            return;
+        }
 
-        $this->store->put($this->storeKey, json_encode($data));
+        // writing may yield: what changes meanwhile is left to the next save
+        $shards = $this->changedShards;
+        $this->changedShards = [];
+        $this->saved = $data;
+
+        try {
+            if ($this->splitChannels) {
+                // the shards go first: until the common state is written without them, its own channel pts count
+                foreach ($shards as $shard => $_) {
+                    $this->store->put($this->storeKey . ':' . $shard, json_encode($this->channelPts[$shard] ?? []));
+                }
+            } else {
+                $data['channel_pts'] = $this->getAllChannelPts();
+            }
+            if ($commonChanged || !$this->splitChannels) {
+                $this->store->put($this->storeKey, json_encode($data + ['updated_at' => time()]));
+            }
+        } catch (\Throwable $e) {
+            $this->changedShards += $shards;
+            $this->saved = null;
+            throw $e;
+        }
+    }
+
+    /**
+     * The channel pts stored apart, unless the common state holds them: then
+     * it was written later, by a version or with an option that keeps all
+     * together, and they are split with the next save.
+     *
+     * @param array<string, mixed> $data the stored common state
+     */
+    private function loadChannelPts(array $data): void
+    {
+        $this->channelPts = [];
+        foreach ($data['channel_pts'] ?? [] as $channelId => $pts) {
+            $this->channelPts[$channelId % self::CHANNEL_SHARDS][$channelId] = $pts;
+        }
+        if (!$this->splitChannels) {
+            return;
+        }
+        if (isset($data['channel_pts'])) {
+            // every shard: one left from before may hold older values
+            $this->changedShards = array_fill_keys(range(0, self::CHANNEL_SHARDS - 1), true);
+
+            return;
+        }
+        for ($shard = 0; $shard < self::CHANNEL_SHARDS; $shard++) {
+            $json = $this->store->get($this->storeKey . ':' . $shard);
+            $pts = $json === null ? null : json_decode($json, true);
+            if (is_array($pts)) {
+                $this->channelPts[$shard] = $pts;
+            }
+        }
     }
 
     public function load(): void
@@ -191,6 +264,7 @@ class UpdateState
             return;
         }
 
+        \LaraGram\MTProto\Store\EncryptedStore::refuseIfEncrypted($json, "update state of session '{$this->storeKey}'");
         $data = json_decode($json, true);
         if (!is_array($data)) {
             return;
@@ -201,7 +275,7 @@ class UpdateState
         $this->date = $data['date'] ?? 0;
         $this->seq = $data['seq'] ?? 0;
         $this->initialised = $data['initialised'] ?? false;
-        $this->channelPts = $data['channel_pts'] ?? [];
+        $this->loadChannelPts($data);
     }
 
     /**
