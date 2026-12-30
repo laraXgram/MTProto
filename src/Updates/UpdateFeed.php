@@ -690,6 +690,7 @@ class UpdateFeed
 
             'updateDeleteMessages',
             'updateDeleteChannelMessages' => $this->dispatchEvent('deletedMessages', $wrapped),
+            'updateDeleteMessagesUpTo' => $this->dispatchEvent('deletedMessagesUpTo', $wrapped),
 
             'updateMessageID' => $this->dispatchEvent('messageId', $wrapped),
 
@@ -916,6 +917,9 @@ class UpdateFeed
 
             // ── SIM binding ──
             'updateSimBindState' => $this->dispatchEvent('simBindState', $wrapped),
+
+            // ── AI providers ──
+            'updateAgentSettings' => $this->dispatchEvent('agentSettings', $wrapped),
 
             default => null,
         };
@@ -1235,6 +1239,7 @@ class UpdateFeed
             'updateChannelMessageForwards',
             'updateChannelAvailableMessages',
             'updatePinnedChannelMessages' => $update['channel_id'] ?? null,
+            'updateDeleteMessagesUpTo' => $update['peer']['channel_id'] ?? null,
             default => null,
         };
     }

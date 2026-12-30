@@ -24,6 +24,7 @@ use LaraGram\Support\Facades\Facade;
  * @method static \LaraGram\Listening\Listen onEditedMessage(\Closure|array|string $action) Edited messages
  * @method static \LaraGram\Listening\Listen onSentMessage(\Closure|array|string $action) Own sent-message confirmations
  * @method static \LaraGram\Listening\Listen onDeletedMessages(\Closure|array|string $action) Deleted messages
+ * @method static \LaraGram\Listening\Listen onDeletedMessagesUpTo(\Closure|array|string $action) All messages of a chat or topic up to an id were deleted
  * @method static \LaraGram\Listening\Listen onPinnedMessages(\Closure|array|string $action) Pinned-message events
  * @method static \LaraGram\Listening\Listen onScheduledMessage(\Closure|array|string $action) New scheduled messages
  * @method static \LaraGram\Listening\Listen onDeleteScheduled(\Closure|array|string $action) Deleted scheduled messages
@@ -197,6 +198,7 @@ use LaraGram\Support\Facades\Facade;
  * @method static \LaraGram\Listening\Listen onNewAuthorization(\Closure|array|string $action) New authorization (login on the account)
  * @method static \LaraGram\Listening\Listen onLoginToken(\Closure|array|string $action) Login-token / sent-phone-code events
  * @method static \LaraGram\Listening\Listen onSimBindState(\Closure|array|string $action) SIM-binding state of the account changed
+ * @method static \LaraGram\Listening\Listen onAgentSettings(\Closure|array|string $action) Connected AI providers, model or effort changed
  * @method static \LaraGram\Listening\Listen onWebPage(\Closure|array|string $action) Web-page (link preview) updates
  * @method static \LaraGram\Listening\Listen onConfig(\Closure|array|string $action) Config updates
  * @method static \LaraGram\Listening\Listen onDcOptions(\Closure|array|string $action) DC-options updates

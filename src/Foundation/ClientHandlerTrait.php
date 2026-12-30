@@ -816,6 +816,16 @@ trait ClientHandlerTrait
         return $this->addListen('UPDATE', 'sim_bind_state', $action);
     }
 
+    public function onDeletedMessagesUpTo(Closure|array|string $action)
+    {
+        return $this->addListen('UPDATE', 'deleted_messages_up_to', $action);
+    }
+
+    public function onAgentSettings(Closure|array|string $action)
+    {
+        return $this->addListen('UPDATE', 'agent_settings', $action);
+    }
+
     public function onUpdate(Closure|array|string $action)
     {
         return $this->addListen('UPDATE', '*', $action)->fallback();

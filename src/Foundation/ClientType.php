@@ -230,6 +230,9 @@ enum ClientType: string
         'updateForYouSettings' => 'feed_settings',
 
         'updateSimBindState' => 'sim_bind_state',
+
+        'updateDeleteMessagesUpTo' => 'deleted_messages_up_to',
+        'updateAgentSettings' => 'agent_settings',
     ];
 
     const MESSAGE_CONSTRUCTORS = [
