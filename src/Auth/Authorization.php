@@ -15,13 +15,23 @@ use LaraGram\MTProto\Exceptions\MTProtoException;
  * Supports full interactive login flow:
  *   sendCode() → signIn() → checkPassword() → signUp()
  *
- * Or use the interactive() method for a guided CLI login.
+ * Telegram decides how the code is delivered ({@see codeInfo()}), and may ask
+ * for a login email first (state "waiting_email"):
+ *   sendCode() → sendLoginEmail() → verifyLoginEmail() → signIn() → ...
+ *
+ * The `client:auth` command guides through all of it.
  */
 class Authorization
 {
     // Authorization states
     public const STATE_NONE = 'none';
     public const STATE_WAITING_CODE = 'waiting_code';
+    /** Telegram requires a login email before it sends a code: {@see sendLoginEmail()}. */
+    public const STATE_WAITING_EMAIL = 'waiting_email';
+    /** The new login email has to be confirmed: {@see verifyLoginEmail()}. */
+    public const STATE_WAITING_EMAIL_CODE = 'waiting_email_code';
+    /** Telegram only sends the code after a purchase in an official app. */
+    public const STATE_WAITING_PAYMENT = 'waiting_payment';
     public const STATE_WAITING_PASSWORD = 'waiting_password';
     public const STATE_WAITING_SIGNUP = 'waiting_signup';
     public const STATE_AUTHORIZED = 'authorized';
@@ -45,6 +55,16 @@ class Authorization
      * Phone code hash from sendCode.
      */
     private ?string $phoneCodeHash = null;
+
+    /**
+     * The last auth.sentCode, auth.sentCodePaymentRequired or null.
+     */
+    private ?array $sentCode = null;
+
+    /**
+     * The auth.authorizationSignUpRequired of a number without an account.
+     */
+    private ?array $signUpRequired = null;
 
     /**
      * Create a new Authorization instance.
@@ -72,111 +92,204 @@ class Authorization
     }
 
     /**
-     * Send verification code to phone.
+     * Send verification code to phone. Check {@see getState()} afterwards: a
+     * login email or a purchase may be required before a code is sent.
      *
      * @param string $phoneNumber Phone number in international format
+     * @param array $settings codeSettings fields, e.g. `logout_tokens` (future auth tokens)
      * @return array Sent code info (type, phone_code_hash, next_type, timeout)
      * @throws MTProtoException On failure (except PHONE_MIGRATE which is handled automatically)
      */
-    public function sendCode(string $phoneNumber): array
+    public function sendCode(string $phoneNumber, array $settings = []): array
     {
         $this->phoneNumber = $phoneNumber;
+        $restarted = false;
 
-        try {
-            $result = $this->client->invoke('auth.sendCode', [
-                'phone_number' => $phoneNumber,
-                'api_id' => $this->client->getApiId(),
-                'api_hash' => $this->client->getApiHash(),
-                'settings' => ['_' => 'codeSettings'],
-            ]);
-        } catch (MTProtoException $e) {
-            // Handle PHONE_MIGRATE_X error - need to switch to different DC
-            if (preg_match('/PHONE_MIGRATE_(\d+)/', $e->getMessage(), $matches)) {
-                $newDcId = (int) $matches[1];
+        while (true) {
+            try {
+                return $this->handleSentCode($this->client->invoke('auth.sendCode', [
+                    'phone_number' => $phoneNumber,
+                    'api_id' => $this->client->getApiId(),
+                    'api_hash' => $this->client->getApiHash(),
+                    'settings' => ['_' => 'codeSettings'] + $settings,
+                ]));
+            } catch (MTProtoException $e) {
+                $message = $e->getMessage();
 
-                // Switch to the correct DC (void; throws on failure).
-                try {
-                    $this->client->switchDc($newDcId);
-                } catch (\Throwable $se) {
-                    throw new MTProtoException("Failed to switch to DC{$newDcId}: {$se->getMessage()}");
+                // The number belongs to another DC.
+                if (preg_match('/PHONE_MIGRATE_(\d+)/', $message, $matches) && (int) $matches[1] !== $this->client->getDcId()) {
+                    $newDcId = (int) $matches[1];
+                    try {
+                        $this->client->switchDc($newDcId);
+                    } catch (\Throwable $se) {
+                        throw new MTProtoException("Failed to switch to DC{$newDcId}: {$se->getMessage()}");
+                    }
+                    continue;
                 }
 
-                // Retry sendCode on the new DC
-                return $this->sendCode($phoneNumber);
+                if (!$restarted && str_contains($message, 'AUTH_RESTART')) {
+                    $restarted = true;
+                    continue;
+                }
+
+                // A logout token was accepted in place of the code.
+                if (str_contains($message, 'SESSION_PASSWORD_NEEDED')) {
+                    $this->state = self::STATE_WAITING_PASSWORD;
+                }
+
+                throw $e;
             }
+        }
+    }
 
-            throw $e;
+    /**
+     * Send the code again, by the way announced as `next_type`.
+     *
+     * @param string|null $reason why the last code couldn't be used, for official apps
+     * @return array New sent code info
+     */
+    public function resendCode(?string $reason = null): array
+    {
+        $params = $this->pendingLogin();
+        if ($reason !== null) {
+            $params['reason'] = $reason;
         }
 
-        // Handle auth.sentCodeSuccess (auto-authorized, e.g. test numbers)
-        if (($result['_'] ?? '') === 'auth.sentCodeSuccess') {
-            $this->state = self::STATE_AUTHORIZED;
-            return $result;
+        return $this->handleSentCode($this->client->invoke('auth.resendCode', $params));
+    }
+
+    /**
+     * How the last code was sent, or null when no login is pending.
+     *
+     * - `type`: app, sms, call, flash_call, missed_call, email, email_setup,
+     *   fragment, firebase, sms_word, sms_phrase or payment
+     * - `length`: digits of the code, null for words
+     * - `hint`: the email pattern, number prefix or pattern, first letter or
+     *   word, or the fragment.com URL
+     * - `next`: the type {@see resendCode()} would use, null for none
+     * - `timeout`: seconds to wait before that
+     *
+     * @return array{type: string, length: ?int, hint: ?string, next: ?string, timeout: ?int}|null
+     */
+    public function codeInfo(): ?array
+    {
+        if ($this->sentCode === null) {
+            return null;
         }
 
-        $this->phoneCodeHash = $result['phone_code_hash'];
-        $this->state = self::STATE_WAITING_CODE;
+        $type = $this->sentCode['type'] ?? [];
+        $next = $this->sentCode['next_type']['_'] ?? null;
+
+        return [
+            'type' => match ($type['_'] ?? '') {
+                '' => 'payment',
+                'auth.sentCodeTypeEmailCode' => 'email',
+                'auth.sentCodeTypeSetUpEmailRequired' => 'email_setup',
+                'auth.sentCodeTypeFragmentSms' => 'fragment',
+                'auth.sentCodeTypeFirebaseSms' => 'firebase',
+                default => self::snake(substr($type['_'], strlen('auth.sentCodeType'))),
+            },
+            'length' => isset($type['length']) ? (int) $type['length'] : null,
+            'hint' => $type['email_pattern'] ?? $type['prefix'] ?? $type['pattern'] ?? $type['beginning'] ?? $type['url'] ?? null,
+            'next' => match ($next) {
+                null => null,
+                'auth.codeTypeFragmentSms' => 'fragment',
+                default => self::snake(substr($next, strlen('auth.codeType'))),
+            },
+            'timeout' => isset($this->sentCode['timeout']) ? (int) $this->sentCode['timeout'] : null,
+        ];
+    }
+
+    /**
+     * Tell Telegram that the SMS code didn't arrive.
+     *
+     * @param string $mnc mobile network code of the carrier
+     */
+    public function reportMissingCode(string $mnc): bool
+    {
+        return (bool) $this->client->invoke('auth.reportMissingCode', $this->pendingLogin() + ['mnc' => $mnc]);
+    }
+
+    /**
+     * Send a code to an email address that will receive the login codes: during
+     * a login in the state "waiting_email", or to change it once logged in.
+     *
+     * @return array account.sentEmailCode (email_pattern, length)
+     */
+    public function sendLoginEmail(string $email): array
+    {
+        $result = $this->client->invoke('account.sendVerifyEmailCode', [
+            'purpose' => $this->emailPurpose(),
+            'email' => $email,
+        ]);
+
+        if ($this->state === self::STATE_WAITING_EMAIL) {
+            $this->state = self::STATE_WAITING_EMAIL_CODE;
+        }
 
         return $result;
     }
 
     /**
-     * Resend verification code.
+     * Confirm the address given to {@see sendLoginEmail()}. During a login,
+     * Telegram sends the login code next: the result is its sent code info.
+     *
+     * @return array auth.sentCode during a login, account.emailVerified otherwise
+     */
+    public function verifyLoginEmail(string $code): array
+    {
+        $result = $this->client->invoke('account.verifyEmail', [
+            'purpose' => $this->emailPurpose(),
+            'verification' => ['_' => 'emailVerificationCode', 'code' => trim($code)],
+        ]);
+
+        return ($result['_'] ?? '') === 'account.emailVerifiedLogin'
+            ? $this->handleSentCode($result['sent_code'])
+            : $result;
+    }
+
+    /**
+     * Stop sending the login codes to an email address that is out of reach.
+     * Accounts with 2FA have to wait some days for it (`reset_pending_date`).
      *
      * @return array New sent code info
      */
-    public function resendCode(): array
+    public function resetLoginEmail(): array
     {
-        if ($this->phoneNumber === null || $this->phoneCodeHash === null) {
-            throw new MTProtoException('No pending phone login. Call sendCode() first.');
-        }
-
-        $result = $this->client->invoke('auth.resendCode', [
-            'phone_number' => $this->phoneNumber,
-            'phone_code_hash' => $this->phoneCodeHash,
-        ]);
-
-        $this->phoneCodeHash = $result['phone_code_hash'];
-
-        return $result;
+        return $this->handleSentCode($this->client->invoke('auth.resetLoginEmail', $this->pendingLogin()));
     }
 
     /**
      * Sign in with code.
      *
-     * @param string $code Verification code
+     * @param string $code Verification code, word or phrase
      * @return array auth.authorization or auth.authorizationSignUpRequired
      * @throws MTProtoException With code SESSION_PASSWORD_NEEDED if 2FA is enabled
      */
     public function signIn(string $code): array
     {
-        if ($this->phoneNumber === null || $this->phoneCodeHash === null) {
-            throw new MTProtoException('No pending phone login. Call sendCode() first.');
+        $params = $this->pendingLogin();
+        $code = trim($code);
+
+        if (($this->sentCode['type']['_'] ?? '') === 'auth.sentCodeTypeEmailCode') {
+            $params['email_verification'] = ['_' => 'emailVerificationCode', 'code' => $code];
+        } else {
+            $params['phone_code'] = $code;
         }
 
         try {
-            $result = $this->client->invoke('auth.signIn', [
-                'phone_number' => $this->phoneNumber,
-                'phone_code_hash' => $this->phoneCodeHash,
-                'phone_code' => $code,
-            ]);
-
-            if (isset($result['_']) && $result['_'] === 'auth.authorizationSignUpRequired') {
-                $this->state = self::STATE_WAITING_SIGNUP;
-                return $result;
-            }
-
-            $this->state = self::STATE_AUTHORIZED;
-            return $result;
-
+            $result = $this->client->invoke('auth.signIn', $params);
         } catch (MTProtoException $e) {
             if (str_contains($e->getMessage(), 'SESSION_PASSWORD_NEEDED')) {
-                $this->state = self::STATE_WAITING_PASSWORD;
-                throw $e; // Let caller handle password entry
+                $this->state = self::STATE_WAITING_PASSWORD; // the caller asks for the password
             }
 
             throw $e;
         }
+
+        $this->handleAuthorization($result);
+
+        return $result;
     }
 
     /**
@@ -264,6 +377,16 @@ class Authorization
     }
 
     /**
+     * What Telegram asks for before {@see signUp()}: `terms_of_service` to
+     * accept, and `sim_check_required` when the new account needs a check of the
+     * phone's SIM card, which only the official mobile apps can do.
+     */
+    public function signUpInfo(): ?array
+    {
+        return $this->signUpRequired;
+    }
+
+    /**
      * Sign up new account.
      *
      * @param string $firstName First name
@@ -272,13 +395,7 @@ class Authorization
      */
     public function signUp(string $firstName, string $lastName = ''): array
     {
-        if ($this->phoneNumber === null || $this->phoneCodeHash === null) {
-            throw new MTProtoException('No pending phone login. Call sendCode() first.');
-        }
-
-        $result = $this->client->invoke('auth.signUp', [
-            'phone_number' => $this->phoneNumber,
-            'phone_code_hash' => $this->phoneCodeHash,
+        $result = $this->client->invoke('auth.signUp', $this->pendingLogin() + [
             'first_name' => $firstName,
             'last_name' => $lastName,
         ]);
@@ -398,6 +515,7 @@ class Authorization
             $this->state = self::STATE_NONE;
             $this->phoneNumber = null;
             $this->phoneCodeHash = null;
+            $this->sentCode = null;
             return true;
         } catch (MTProtoException $e) {
             return false;
@@ -425,8 +543,64 @@ class Authorization
         $this->state = self::STATE_NONE;
         $this->phoneNumber = null;
         $this->phoneCodeHash = null;
+        $this->sentCode = null;
 
         return true;
+    }
+
+    /**
+     * Take over an auth.SentCode, however it was received.
+     */
+    private function handleSentCode(array $result): array
+    {
+        // A logout token was accepted: no code needed.
+        if (($result['_'] ?? '') === 'auth.sentCodeSuccess') {
+            $this->sentCode = null;
+            $this->handleAuthorization($result['authorization']);
+
+            return $result;
+        }
+
+        $this->phoneCodeHash = $result['phone_code_hash'];
+        $this->sentCode = $result;
+        $this->state = match (true) {
+            $result['_'] === 'auth.sentCodePaymentRequired' => self::STATE_WAITING_PAYMENT,
+            ($result['type']['_'] ?? '') === 'auth.sentCodeTypeSetUpEmailRequired' => self::STATE_WAITING_EMAIL,
+            default => self::STATE_WAITING_CODE,
+        };
+
+        return $result;
+    }
+
+    private function handleAuthorization(array $authorization): void
+    {
+        $signUp = ($authorization['_'] ?? '') === 'auth.authorizationSignUpRequired';
+        $this->signUpRequired = $signUp ? $authorization : null;
+        $this->state = $signUp ? self::STATE_WAITING_SIGNUP : self::STATE_AUTHORIZED;
+    }
+
+    /**
+     * @return array{phone_number: string, phone_code_hash: string}
+     */
+    private function pendingLogin(): array
+    {
+        if ($this->phoneNumber === null || $this->phoneCodeHash === null) {
+            throw new MTProtoException('No pending phone login. Call sendCode() first.');
+        }
+
+        return ['phone_number' => $this->phoneNumber, 'phone_code_hash' => $this->phoneCodeHash];
+    }
+
+    private function emailPurpose(): array
+    {
+        return in_array($this->state, [self::STATE_WAITING_EMAIL, self::STATE_WAITING_EMAIL_CODE], true)
+            ? ['_' => 'emailVerifyPurposeLoginSetup'] + $this->pendingLogin()
+            : ['_' => 'emailVerifyPurposeLoginChange'];
+    }
+
+    private static function snake(string $name): string
+    {
+        return strtolower((string) preg_replace('/(?<!^)[A-Z]/', '_$0', $name));
     }
 
     /**

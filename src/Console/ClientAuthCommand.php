@@ -300,6 +300,10 @@ class ClientAuthCommand extends Command
                 $auth->sendCode($phone);
             });
         } catch (\Throwable $e) {
+            if ($this->isPasswordNeeded($e)) {
+                return $this->handle2FA($auth);
+            }
+
             if ($allowReset && str_contains($e->getMessage(), 'BOT_METHOD_INVALID')) {
                 $this->components->warn(
                     "Session '{$this->session}' already holds a BOT authorization; "
@@ -328,30 +332,118 @@ class ClientAuthCommand extends Command
             return self::FAILURE;
         }
 
-        $code = password('Enter the verification code you received');
+        return $this->continueLogin($auth);
+    }
 
-        if (empty($code)) {
-            $this->components->error('Verification code is required.');
-            return self::FAILURE;
+    /**
+     * Walk through whatever Telegram asks for until the session is logged in.
+     */
+    protected function continueLogin(Authorization $auth): int
+    {
+        $attempts = 0;
+
+        while (true) {
+            try {
+                switch ($auth->getState()) {
+                    case Authorization::STATE_AUTHORIZED:
+                        $this->components->info('✓ Login successful!');
+                        return self::SUCCESS;
+
+                    case Authorization::STATE_WAITING_PASSWORD:
+                        return $this->handle2FA($auth);
+
+                    case Authorization::STATE_WAITING_SIGNUP:
+                        return $this->handleSignUp($auth);
+
+                    case Authorization::STATE_WAITING_PAYMENT:
+                        $this->components->error(
+                            'Telegram only sends an SMS code to this number after a purchase in an official app. '
+                            .'Log in there first, then use --qr here.'
+                        );
+                        return self::FAILURE;
+
+                    case Authorization::STATE_WAITING_EMAIL:
+                        $this->components->warn('Telegram requires an email address that will receive your login codes.');
+                        $email = trim((string) text('Enter your email address'));
+                        if ($email === '') {
+                            $this->components->error('An email address is required.');
+                            return self::FAILURE;
+                        }
+                        $sent = $auth->sendLoginEmail($email);
+                        $this->components->info('A code was sent to ' . ($sent['email_pattern'] ?? $email) . '.');
+                        break;
+
+                    case Authorization::STATE_WAITING_EMAIL_CODE:
+                        $auth->verifyLoginEmail((string) password('Enter the code from the email'));
+                        break;
+
+                    case Authorization::STATE_WAITING_CODE:
+                        $this->askForCode($auth);
+                        break;
+
+                    default:
+                        $this->components->error('Login failed: no pending login.');
+                        return self::FAILURE;
+                }
+
+                $attempts = 0;
+            } catch (\Throwable $e) {
+                $message = $e->getMessage();
+
+                if ($this->isPasswordNeeded($e)) {
+                    return $this->handle2FA($auth);
+                }
+
+                // A typo: ask again.
+                if (++$attempts < 3 && preg_match('/PHONE_CODE_(INVALID|EMPTY)|EMAIL_(INVALID|NOT_ALLOWED)|EMAIL_VERIFY_\w+|CODE_INVALID|SEND_CODE_UNAVAILABLE/', $message)) {
+                    $this->components->warn("Telegram didn't accept that ({$message}). Try again.");
+                    continue;
+                }
+
+                $this->components->error("Sign in failed: {$message}");
+                return self::FAILURE;
+            }
         }
+    }
 
-        try {
-            $result = $auth->signIn($code);
+    /**
+     * Ask for the login code, or have it sent in another way.
+     */
+    protected function askForCode(Authorization $auth): void
+    {
+        $info = $auth->codeInfo() ?? ['type' => 'sms', 'length' => null, 'hint' => null, 'next' => null, 'timeout' => null];
+        $hint = $info['hint'];
 
-            if (isset($result['_']) && $result['_'] === 'auth.authorizationSignUpRequired') {
-                return $this->handleSignUp($auth);
-            }
+        $this->components->info(match ($info['type']) {
+            'app' => 'The code was sent to your other Telegram devices, in the chat "Telegram".',
+            'email' => "The code was sent to your login email {$hint}.",
+            'call' => 'Telegram calls you and tells you the code.',
+            'flash_call' => "Telegram calls you: the code is the calling number ({$hint}).",
+            'missed_call' => "Telegram calls you from a number starting with {$hint}: the code is its last {$info['length']} digits.",
+            'fragment' => "The code is shown on Fragment: {$hint}",
+            'sms_word' => 'An SMS with a word was sent' . ($hint ? ", starting with \"{$hint}\"" : '') . '.',
+            'sms_phrase' => 'An SMS with a phrase was sent' . ($hint ? ", starting with \"{$hint}\"" : '') . '.',
+            'firebase' => 'Telegram only sends this SMS to its official mobile apps; use --qr if no code arrives.',
+            default => 'The code was sent by SMS.',
+        });
 
-            $this->components->info('✓ Login successful!');
-            return self::SUCCESS;
+        $other = match (true) {
+            $info['next'] !== null => 'Leave it empty to get the code by ' . str_replace('_', ' ', $info['next'])
+                . ($info['timeout'] ? " (after {$info['timeout']} seconds)" : ''),
+            $info['type'] === 'email' => 'Leave it empty if you have no access to this email',
+            default => '',
+        };
 
-        } catch (\Throwable $e) {
-            if (str_contains($e->getMessage(), 'SESSION_PASSWORD_NEEDED')) {
-                return $this->handle2FA($auth);
-            }
+        $code = trim((string) password('Enter the verification code you received', hint: $other));
 
-            $this->components->error("Sign in failed: {$e->getMessage()}");
-            return self::FAILURE;
+        if ($code !== '') {
+            $auth->signIn($code);
+        } elseif ($info['next'] !== null) {
+            $auth->resendCode();
+        } elseif ($info['type'] === 'email') {
+            $auth->resetLoginEmail();
+        } else {
+            throw new \RuntimeException('Verification code is required.');
         }
     }
 
@@ -394,6 +486,21 @@ class ClientAuthCommand extends Command
     protected function handleSignUp(Authorization $auth): int
     {
         $this->components->warn('Account does not exist. Sign up required.');
+
+        $info = $auth->signUpInfo() ?? [];
+        if (!empty($info['sim_check_required'])) {
+            $this->components->warn(
+                'Telegram wants to check the SIM card of this number, which only its official mobile apps can do. '
+                .'If signing up fails here, create the account there and log in with --qr.'
+            );
+        }
+        if (!empty($info['terms_of_service']['text'])) {
+            $this->line($info['terms_of_service']['text']);
+            if (select('Do you accept the terms of service?', ['yes', 'no'], 'yes') !== 'yes') {
+                $this->components->error('Aborted.');
+                return self::FAILURE;
+            }
+        }
 
         $firstName = text('Enter your first name');
         $lastName  = text('Enter your last name (optional)', '');
