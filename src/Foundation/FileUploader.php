@@ -192,7 +192,7 @@ final class FileUploader
             $totalParts,
         ));
 
-        $transfer = new ParallelTransfer($this->client->getRuntime(), $sockets, $this->concurrency, $logger);
+        $transfer = new ParallelTransfer($this->client->getRuntime(), $sockets, $this->concurrency, $logger, $this->client->mediaPool()->flow('upload'));
         $done = 0;
 
         $this->client->getRuntime()->run(function () use ($transfer, $part, $fileId, $totalParts, $isBig, $size, $progress, &$done): void {

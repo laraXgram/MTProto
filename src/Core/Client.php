@@ -1131,6 +1131,24 @@ class Client
         return $result;
     }
 
+    /**
+     * Open a new TCP connection for the running pump: from another source port
+     * it usually takes another route.
+     *
+     * @param bool $force also with calls in flight, which are then sent again
+     * @internal
+     */
+    public function renewLink(bool $force = false, float $timeout = 5.0): void
+    {
+        if ($this->pump === null || !$this->pump->renewLink($force)) {
+            return;
+        }
+
+        for ($waited = 0.0; $waited < $timeout && !$this->connection->isConnected(); $waited += 0.02) {
+            $this->getRuntime()->sleep(0.02);
+        }
+    }
+
     public function invokeRaw(string $method, array $params = []): mixed
     {
         $this->ensureConnected();

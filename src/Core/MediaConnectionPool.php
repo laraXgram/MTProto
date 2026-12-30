@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace LaraGram\MTProto\Core;
 
 use LaraGram\MTProto\Exceptions\MTProtoException;
+use LaraGram\MTProto\Transfer\FlowControl;
 
 final class MediaConnectionPool
 {
@@ -22,12 +23,29 @@ final class MediaConnectionPool
      */
     private array $sockets = [];
 
+    /** @var array<string, FlowControl> quota per direction */
+    private array $flows = [];
+
     public function __construct(Client $home, array $options = [])
     {
         $this->home = $home;
 
         $count = (int) ($options['media_sockets'] ?? 4);
         $this->defaultCount = max(1, min(self::MAX_SOCKETS, $count));
+    }
+
+    /**
+     * The quota all transfers of this client share. Telegram counts downloads
+     * and uploads separately.
+     *
+     * @param 'download'|'upload' $direction
+     */
+    public function flow(string $direction): FlowControl
+    {
+        return $this->flows[$direction] ??= new FlowControl(
+            $this->home->getRuntime(),
+            $direction === 'upload' ? FlowControl::UPLOAD_BURST : FlowControl::DOWNLOAD_BURST,
+        );
     }
 
     /**

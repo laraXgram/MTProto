@@ -7,147 +7,214 @@ namespace LaraGram\MTProto\Transfer;
 use LaraGram\MTProto\Runtime\Contracts\Runtime;
 
 /**
- * Paces one file transfer to the rate Telegram accepts.
+ * Spends the transfer quota of an account the way Telegram counts it.
  *
- * Telegram throttles transfer bandwidth per account and answers excess with
- * short FLOOD_WAIT_X errors. Retrying each flooded part on its own leaves its
- * window slot idle and keeps the other parts colliding with the limit. This
- * controller starts unpaced, and on the first flood switches to pacing just
- * under the throughput measured so far, then probes upward slowly (an
- * additive-increase / multiplicative-decrease loop, as in TCP congestion
- * control) so the transfer settles right below the server's ceiling.
+ * Telegram accepts 100 MiB per bot in a window of 5 seconds, separately for
+ * downloads and uploads. The window begins with the first part after the last
+ * one ended, and what exceeds the quota is refused with FLOOD_WAIT_X until it
+ * ends. Within a window parts may go faster than the average, up to about
+ * 30 MiB/s for uploads. So each window is spent a bit faster than needed, and
+ * the next one begins the moment the server allows it; a transfer that ends
+ * within a window doesn't have to wait for the rest of it.
+ *
+ * Downloads have to be gentler: from about 24 MiB/s on Telegram closes the
+ * connections, and what was on its way has to be fetched again.
+ *
+ * It begins with the known quota, and follows what the server really accepts
+ * from there on, as accounts differ.
+ *
+ * One instance is shared by all transfers of a client in the same direction.
  */
 final class FlowControl
 {
-    /** Throughput window used to measure the delivered rate. */
-    private const MEASURE_SECONDS = 1.0;
+    /** Bytes per second Telegram is known to accept from a bot. */
+    public const KNOWN_LIMIT = 20 * 1048576;
 
-    /** Fraction of the measured rate to fall back to after a flood. */
-    private const BACKOFF = 0.9;
+    /** Seconds of one quota window. */
+    private const WINDOW = 5.0;
+
+    /** How much faster than the average a window is spent by uploads... */
+    public const UPLOAD_BURST = 1.35;
+
+    /** ...by downloads... */
+    public const DOWNLOAD_BURST = 1.1;
+
+    /** ...and at least, when the server refuses that. */
+    private const MIN_BURST = 1.05;
+
+    /** Share of refused bytes in a window from which on the quota was overestimated. */
+    private const HEAVY = 0.1;
+
+    /** Growth of the quota after a window without a refusal, doubled with each further one... */
+    private const GROWTH = 0.02;
+
+    /** ...up to this. */
+    private const MAX_GROWTH = 0.1;
+
+    /** Parts that may go at once to catch up with the pace. */
+    private const CATCH_UP = 4;
+
+    /** Seconds after which a part refused with quota left is tried again. */
+    private const RETRY = 0.3;
+
+    /** The seconds of FLOOD_WAIT_X exceed the real wait by up to this. */
+    private const WAIT_SLACK = 2.0;
 
     /**
-     * Per-part probe, as a fraction of the part size. Parts arrive `rate / size`
-     * times a second, so the pacing rate grows by this fraction per second:
-     * SLOW_START doubles it until the ceiling is found, PROBE then creeps up.
+     * Bytes to ask for per window. A little more than the known quota: that costs
+     * nothing, while what isn't asked for is lost.
      */
-    private const SLOW_START = 1.0;
+    private float $quota = self::KNOWN_LIMIT * self::WINDOW * (1 + self::GROWTH);
 
-    private const PROBE = 0.08;
+    private float $burst;
 
-    /** Floods within this many seconds of a cut belong to the same congestion event. */
-    private const CUT_INTERVAL = 1.0;
+    private float $growth = self::GROWTH;
 
-    /** Pacing rate in bytes/s; 0 = unpaced (no flood seen yet). */
-    private float $rate = 0.0;
+    /** When the server's current window began, as far as known. */
+    private float $windowStart = 0.0;
 
-    /** Next moment a paced request may start. */
+    /** When the first part of this window was sent, even if the server's one hadn't begun by then. */
+    private float $openedAt = 0.0;
+
+    /** Bytes sent in this window that weren't refused. */
+    private int $used = 0;
+
+    /** Bytes sent and accepted in this window. */
+    private int $accepted = 0;
+
+    /** Bytes refused in this window for exceeding the quota. */
+    private int $refused = 0;
+
+    /** Bytes accepted in the window before this one. */
+    private int $lastAccepted = 0;
+
+    /** When the first accepted part of this window was sent. */
+    private float $firstAccepted = INF;
+
+    /** Next moment a part may start. */
     private float $nextSlot = 0.0;
 
-    /** @var list<array{0: float, 1: int}> recent [time, bytes] deliveries */
-    private array $delivered = [];
+    /** Next moment a refusal may slow down the pace. */
+    private float $nextSlowdown = 0.0;
 
     private int $floods = 0;
 
-    private float $lastCut = 0.0;
-
-    /** Number of rate cuts so far; the first one only brackets the ceiling. */
-    private int $cuts = 0;
-
-    private float $startedAt;
-
-    private int $totalDelivered = 0;
-
-    private int $largestPart = 0;
-
-    public function __construct(private readonly Runtime $runtime)
+    /**
+     * @param float $maxBurst how much faster than the average a window may be spent
+     */
+    public function __construct(private readonly Runtime $runtime, private readonly float $maxBurst = self::DOWNLOAD_BURST)
     {
-        $this->startedAt = microtime(true);
+        $this->burst = $maxBurst;
     }
 
     /**
-     * Wait for this request's turn under the current pacing rate. Slots are
-     * claimed only when due (never booked ahead), so a rate change applies to
-     * every waiting request at once.
+     * Wait until a part of $bytes may be sent. It has to be reported with
+     * {@see delivered()}, {@see flooded()} or {@see released()} afterwards.
+     *
+     * @return float the time the part is sent at
      */
-    public function acquire(int $bytes): void
+    public function acquire(int $bytes): float
     {
-        $this->largestPart = max($this->largestPart, $bytes);
-
         while (true) {
-            if ($this->rate <= 0.0) {
-                return;
-            }
-
             $now = microtime(true);
-            if ($now + 0.001 >= $this->nextSlot) {
-                $this->nextSlot = max($now, $this->nextSlot) + $bytes / $this->rate;
-                return;
+            if ($now >= $this->windowStart + self::WINDOW) {
+                $this->openWindow($now);
             }
 
-            $this->runtime->sleep(min(0.1, $this->nextSlot - $now));
+            $until = $this->nextSlot;
+            if ($this->used > 0 && $this->used + $bytes > $this->quota) {
+                $until = max($until, $this->windowStart + self::WINDOW);
+            }
+
+            if ($now + 0.001 >= $until) {
+                $this->used += $bytes;
+                $time = $bytes / ($this->rate() * $this->burst);
+                $this->nextSlot = max($now - self::CATCH_UP * $time, $this->nextSlot) + $time;
+
+                return $now;
+            }
+
+            // In short steps: the window may turn out to end earlier or later.
+            $this->runtime->sleep(max(0.001, min(0.05, $until - $now)));
         }
     }
 
     /**
-     * A part was delivered: record it and, when paced, probe a little faster.
+     * A part was delivered.
      */
-    public function delivered(int $bytes): void
+    public function delivered(int $bytes, float $sentAt): void
+    {
+        if ($sentAt >= $this->openedAt) {
+            $this->accepted += $bytes;
+            $this->firstAccepted = min($this->firstAccepted, $sentAt);
+        }
+    }
+
+    /**
+     * A part was given up or failed for another reason than the quota.
+     */
+    public function released(int $bytes, float $sentAt): void
+    {
+        if ($sentAt >= $this->openedAt) {
+            $this->used = max(0, $this->used - $bytes);
+        }
+    }
+
+    /**
+     * The server refused a part, asking to wait $seconds.
+     *
+     * @return float when to send it again
+     */
+    public function flooded(int $bytes, float $sentAt, float $seconds): float
     {
         $now = microtime(true);
-        $this->delivered[] = [$now, $bytes];
-        $this->totalDelivered += $bytes;
-
-        if ($this->rate > 0.0) {
-            $this->rate += $bytes * ($this->cuts < 2 ? self::SLOW_START : self::PROBE);
-        }
-    }
-
-    /**
-     * The server flooded a part: pace just under the rate it actually accepted.
-     */
-    public function flooded(int $seconds): void
-    {
         $this->floods++;
+        $this->released($bytes, $sentAt);
 
-        // Every part in flight floods at once when the limit is hit - that is
-        // one congestion event, so cut the rate once per interval, not per part.
-        $now = microtime(true);
-        if ($now - $this->lastCut < self::CUT_INTERVAL) {
-            return;
+        if ($seconds > self::WINDOW) {
+            return $now + $seconds; // not the quota of a window
         }
 
-        $measured = $this->measuredRate();
-        if ($measured <= 0.0) {
-            // Nothing delivered recently: no basis for a rate yet. The flooded
-            // parts wait the server's seconds; decide once data flows again.
-            return;
+        if ($sentAt < $this->openedAt) {
+            return $now; // from the window before: the new one takes it
         }
 
-        $this->lastCut = $now;
-        $this->cuts++;
-        $this->rate = ($this->rate > 0.0 ? min($this->rate, $measured) : $measured) * self::BACKOFF;
+        if ($sentAt < $this->firstAccepted) {
+            // Nothing sent before it was accepted: the server's last window
+            // hadn't ended yet, so the new one began later than assumed.
+            $this->windowStart = max($this->windowStart, $sentAt);
+            if ($seconds > self::WAIT_SLACK) {
+                $this->nextSlot = max($this->nextSlot, $now + $seconds - self::WAIT_SLACK);
+            }
+
+            return $now + 0.05;
+        }
+
+        $this->refused += $bytes;
+        $end = max($now, $this->windowStart + self::WINDOW);
+        if ($this->used + $bytes > $this->quota) {
+            return $end; // used up: only the next window takes it
+        }
+
+        // Refused with quota left: too fast, or the quota is lower. A window that
+        // isn't used up is lost, so don't wait for the full seconds.
+        // Many parts may be refused at once: that is one event.
+        if ($now >= $this->nextSlowdown && $this->used < 0.9 * $this->quota) {
+            $this->nextSlowdown = $now + 1.0;
+            $this->burst = max(self::MIN_BURST, $this->burst * 0.98);
+        }
+
+        return min($end, $now + self::RETRY);
     }
 
     /**
-     * Bytes/s delivered over the last few seconds.
+     * Bytes/s accepted lately.
      */
     public function measuredRate(): float
     {
-        $now = microtime(true);
-        $cutoff = $now - self::MEASURE_SECONDS;
-
-        while ($this->delivered !== [] && $this->delivered[0][0] < $cutoff) {
-            array_shift($this->delivered);
-        }
-
-        if ($this->delivered === []) {
-            return 0.0;
-        }
-
-        $bytes = array_sum(array_column($this->delivered, 1));
-        $span = max(0.25, $now - $this->delivered[0][0]);
-
-        return $bytes / $span;
+        return $this->lastAccepted > 0
+            ? $this->lastAccepted / self::WINDOW
+            : $this->accepted / max(0.25, microtime(true) - $this->windowStart);
     }
 
     public function floods(): int
@@ -155,8 +222,36 @@ final class FlowControl
         return $this->floods;
     }
 
+    /**
+     * Average bytes/s the quota allows.
+     */
     public function rate(): float
     {
-        return $this->rate;
+        return $this->quota / self::WINDOW;
+    }
+
+    /**
+     * Begin a new window, and learn from the one that ended.
+     */
+    private function openWindow(float $now): void
+    {
+        if ($this->refused > self::HEAVY * ($this->refused + $this->accepted)) {
+            $this->quota = max(0.5 * $this->quota, min($this->quota, 1.05 * $this->accepted));
+        } elseif ($this->refused === 0 && $this->accepted > 0.95 * $this->quota) {
+            // All of it was accepted. Asking for a little more costs nothing:
+            // what is refused at the end of a window would have to wait anyway.
+            $this->quota *= 1 + $this->growth;
+            $this->growth = min(self::MAX_GROWTH, 2 * $this->growth);
+        }
+        if ($this->refused > 0) {
+            $this->growth = $this->rate() < self::KNOWN_LIMIT ? self::MAX_GROWTH : self::GROWTH;
+        } else {
+            $this->burst = min($this->maxBurst, $this->burst * 1.01);
+        }
+
+        $this->lastAccepted = $now - $this->windowStart < 2 * self::WINDOW ? $this->accepted : 0;
+        $this->windowStart = $this->openedAt = $now;
+        $this->used = $this->accepted = $this->refused = 0;
+        $this->firstAccepted = INF;
     }
 }

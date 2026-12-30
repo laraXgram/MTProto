@@ -210,6 +210,12 @@ class FileDecoder
         if ($handle === false) {
             throw new MTProtoException("Cannot open file for writing: {$path}");
         }
+        // Not mode "wb": ext4 writes a file that was truncated to the disk while
+        // closing it, even one that was empty before (tempnam()), which takes
+        // seconds for a large one.
+        if ((fstat($handle)['size'] ?? 0) > 0) {
+            ftruncate($handle, 0);
+        }
 
         if ($this->canParallelize($dcId, $size)) {
             try {
@@ -486,7 +492,7 @@ class FileDecoder
 
         $logger?->info("FileDecoder: parallel download DC{$dcId} - " . count($conns) . " socket(s), window {$window}, {$total} chunk(s)");
 
-        $transfer = new ParallelTransfer($runtime, $conns, $window, $logger);
+        $transfer = new ParallelTransfer($runtime, $conns, $window, $logger, $this->client->mediaPool()->flow('download'));
         $written = 0;
         $error = null;
 

@@ -323,6 +323,33 @@ final class MessagePump
         }
     }
 
+    /**
+     * Drop the TCP connection on purpose: the reader notices and reconnects.
+     *
+     * An idle link starts a new session along with it: the server may take a
+     * while to notice that the old connection is gone, and send answers there.
+     * With calls in flight only $force drops it; the session stays then, and the
+     * calls that get no answer are sent again.
+     *
+     * @return bool whether the connection was dropped
+     */
+    public function renewLink(bool $force = false): bool
+    {
+        if (!$this->running || !$this->connection->isConnected() || ($this->pending !== [] && !$force)) {
+            return false;
+        }
+        if ($this->pending === []) {
+            $this->sendLastAcks(); // or the server keeps the last answers for the old session
+            $this->pendingAcks = [];
+            $this->unackedBytes = 0;
+            $this->session->regenerateSessionId();
+        }
+        $this->lastFrameAt = microtime(true);
+        $this->connection->disconnect();
+
+        return true;
+    }
+
     public function isRunning(): bool
     {
         return $this->running;
