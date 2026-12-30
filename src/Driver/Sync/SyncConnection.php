@@ -83,8 +83,9 @@ class SyncConnection implements ConnectionInterface, DriverInterface
         socket_set_option($socket, SOL_SOCKET, SO_KEEPALIVE, 1);
         socket_set_option($socket, SOL_TCP, TCP_NODELAY, 1);
 
-        // Connect with timeout
-        socket_set_nonblock($socket);
+        // Connect with timeout. Swoole's hook warns that it simulates this; the
+        // receive timeout it changes for that is set again below.
+        @socket_set_nonblock($socket);
 
         $result = @socket_connect($socket, $address, $port);
 
