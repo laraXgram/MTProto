@@ -49,10 +49,10 @@ final class MediaConnectionPool
         $sameDc = $dcId === $this->home->getDcId();
         $logger = $this->home->getLogger();
 
+        // The home connection stays out of transfers: its endpoint has a small
+        // receive window (about 1 MB/s far from the DC), and parts queued on it
+        // would delay every other call and update.
         $existing = $this->sockets[$dcId] ?? [];
-        if ($sameDc && $existing === []) {
-            $existing[] = $this->home;
-        }
 
         $exported = null;
         $exportAuth = function () use (&$exported, $dcId): array {
@@ -103,10 +103,15 @@ final class MediaConnectionPool
 
                 $errors[] = $e;
                 $logger?->warning('MediaConnectionPool: extra socket to DC' . $dcId . " failed: {$msg}");
-                if (str_contains($msg, 'FLOOD') || str_contains($msg, '-429')) {
+                if (count($errors) >= $want || str_contains($msg, 'FLOOD') || str_contains($msg, '-429')) {
                     break;
                 }
             }
+        }
+
+        if ($existing === [] && $sameDc && $this->home->supportsConcurrentInvoke()) {
+            $logger?->warning("MediaConnectionPool: no media socket to DC{$dcId}, using the home connection");
+            return [$this->home]; // not remembered: the next transfer tries again
         }
 
         if ($existing === []) {
@@ -129,7 +134,7 @@ final class MediaConnectionPool
             count($existing),
             $dcId,
             $want,
-            $sameDc ? ', incl. home' : ', cross-DC',
+            $sameDc ? '' : ', cross-DC',
         ));
 
         $this->sockets[$dcId] = $existing;
