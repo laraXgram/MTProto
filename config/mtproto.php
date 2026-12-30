@@ -402,7 +402,7 @@ return [
         'preset' => env('CLIENT_DEVICE_PRESET', 'tdesktop'),
         // 'device_model'   => 'My Device',
         // 'system_version' => 'Windows 10',
-        // 'app_version'    => '5.7.3 x64',
+        // 'app_version'    => '7.6 x64',
         // 'lang_code'      => 'en',
     ],
 ];

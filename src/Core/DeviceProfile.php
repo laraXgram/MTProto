@@ -43,7 +43,7 @@ final class DeviceProfile
         'tdesktop' => [
             'device_model'     => 'Desktop',
             'system_version'   => 'Windows 10',
-            'app_version'      => '5.7.3 x64',
+            'app_version'      => '7.6 x64',
             'system_lang_code' => 'en-US',
             'lang_pack'        => 'tdesktop',
             'lang_code'        => 'en',
@@ -51,7 +51,7 @@ final class DeviceProfile
         'android' => [
             'device_model'     => 'Samsung Galaxy S23',
             'system_version'   => 'SDK 34',
-            'app_version'      => '10.6.1 (4365)',
+            'app_version'      => '13.5.0 (7494)',
             'system_lang_code' => 'en-US',
             'lang_pack'        => 'android',
             'lang_code'        => 'en',
@@ -59,7 +59,7 @@ final class DeviceProfile
         'ios' => [
             'device_model'     => 'iPhone 15 Pro',
             'system_version'   => '17.4.1',
-            'app_version'      => '10.6.1',
+            'app_version'      => '13.5.1',
             'system_lang_code' => 'en-US',
             'lang_pack'        => 'ios',
             'lang_code'        => 'en',
@@ -67,7 +67,7 @@ final class DeviceProfile
         'macos' => [
             'device_model'     => 'MacBook Pro',
             'system_version'   => '14.4.1',
-            'app_version'      => '10.6.1',
+            'app_version'      => '13.3',
             'system_lang_code' => 'en-US',
             'lang_pack'        => 'macos',
             'lang_code'        => 'en',
@@ -75,7 +75,7 @@ final class DeviceProfile
         'web' => [
             'device_model'     => 'Chrome 123',
             'system_version'   => 'Windows',
-            'app_version'      => '1.0 K',
+            'app_version'      => '2.3 K',
             'system_lang_code' => 'en-US',
             'lang_pack'        => 'webk',
             'lang_code'        => 'en',
@@ -103,7 +103,7 @@ final class DeviceProfile
         return new self(
             deviceModel:    (string) ($a['device_model']     ?? 'Desktop'),
             systemVersion:  (string) ($a['system_version']   ?? 'Windows 10'),
-            appVersion:     (string) ($a['app_version']      ?? '5.7.3 x64'),
+            appVersion:     (string) ($a['app_version']      ?? '7.6 x64'),
             systemLangCode: (string) ($a['system_lang_code'] ?? 'en-US'),
             langPack:       (string) ($a['lang_pack']        ?? ''),
             langCode:       (string) ($a['lang_code']        ?? 'en'),
