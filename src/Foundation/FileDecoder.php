@@ -206,7 +206,7 @@ class FileDecoder
     {
         $this->files->ensureDirectoryExists(dirname($path), 0755);
 
-        $handle = fopen($path, 'wb');
+        $handle = fopen($path, 'cb');
         if ($handle === false) {
             throw new MTProtoException("Cannot open file for writing: {$path}");
         }
