@@ -107,8 +107,9 @@ trait HandlesWallet
     /**
      * The staking state of the wallet (layer 236): `walletStakingInfo` with
      * `apr` (annual rate as a fraction, e.g. 0.114), `staked`, `available`
-     * and `pending_ton` in nanotons, `round_closes_at`, and the `halted` /
-     * `deposits_closed` flags.
+     * and `pending_ton` in nanotons, `round_closes_at`, the `halted` /
+     * `deposits_closed` flags, and since layer 238 the earnings in nanotons:
+     * `daily_profit`, `monthly_profit` and `earned_total`.
      */
     public function getWalletStaking(): mixed
     {
@@ -138,6 +139,36 @@ trait HandlesWallet
         return $this->invoke('wallet.unstake', $amount === null
             ? ['withdraw_all' => true, 'amount' => 0]
             : ['amount' => $amount]);
+    }
+
+    /**
+     * A collectible (Fragment) username or phone number: its price and purchase
+     * date, and since layer 239 its owner, the chat it is assigned to and
+     * whether that is possible for bots.
+     */
+    public function getCollectibleInfo(string $collectible): mixed
+    {
+        return $this->invoke('fragment.getCollectibleInfo', [
+            'collectible' => preg_match('/^\+?[\d\s]+$/', $collectible)
+                ? ['_' => 'inputCollectiblePhone', 'phone' => (string) preg_replace('/\D/', '', $collectible)]
+                : ['_' => 'inputCollectibleUsername', 'username' => ltrim($collectible, '@')],
+        ]);
+    }
+
+    /**
+     * Assign a collectible username of the wallet to a chat, channel or bot, or
+     * to nothing when `$peer` is null. Either it is done
+     * (`fragment.assignUsernameResultAssigned`), or the result is a transaction
+     * (nft_address, payload, amount in nanotons) to sign and send from the wallet.
+     */
+    public function assignCollectibleUsername(string $username, string|int|array|null $peer = null): mixed
+    {
+        $params = ['username' => ltrim($username, '@')];
+        if ($peer !== null) {
+            $params['peer'] = $peer;
+        }
+
+        return $this->invoke('fragment.assignUsername', $params);
     }
 
     /**

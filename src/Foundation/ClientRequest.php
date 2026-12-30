@@ -39,6 +39,7 @@ use LaraGram\Support\Traits\Macroable;
  * @property-read Types\MessageEntity[]|null $entities     Entities
  * @property-read string|null $type                        Type string
  * @property-read string|null $text                        Text (updateTranscribedAudio)
+ * @property-read Types\TranscriptionTimestamp[]|null $timestamps When each part of the text is spoken (onTranscribedAudio)
  * @property-read Types\WebPage|null $webpage              Web page (updateWebPage)
  * @property-read int|null $channel_id                     Channel ID
  * @property-read int|null $max_id                         Max read ID
@@ -74,7 +75,7 @@ use LaraGram\Support\Traits\Macroable;
  * @property-read Types\PollResults|null $results          Poll results
  * @property-read int|null $poll_id                        Poll ID
  * @property-read Types\ChatBannedRights|null $default_banned_rights Default banned rights
- * @property-read Types\PeerSettings|null $settings        Peer settings
+ * @property-read Types\PeerSettings|Types\AgentSettings|null $settings Peer settings, or AI provider settings (onAgentSettings)
  * @property-read int|null $actor_id                       Actor user ID (updateChatParticipant)
  * @property-read Types\ChatParticipant|null $prev_participant Previous participant
  * @property-read Types\ChatParticipant|null $new_participant New participant
@@ -114,7 +115,7 @@ use LaraGram\Support\Traits\Macroable;
  * @method mixed markAsRead(string|int $peer, int $maxId = 0)
  * @method mixed sendChatAction(string|int $peer, string $action = 'typing', array $params = [])
  * @method mixed sendTyping(string|int $peer)
- * @method mixed blockUser(string|int $peer)
+ * @method mixed blockUser(array|string|int $peer, ?int $until = null)
  * @method mixed unblockUser(string|int $peer)
  * @method mixed getFullChat(string|int $peer)
  * @method mixed banChatMember(string|int $peer, string|int $user, int $until = 0)
@@ -157,6 +158,7 @@ use LaraGram\Support\Traits\Macroable;
  * @method mixed transcribeAudioFile(string|array $file)
  * @method ?array getFileInfo(TLObject|array $media, ?string $thumbSize = null)
  * @method \Generator iterateAdminLog(array|string|int $peer, string $query = '', array $params = [], ?int $limit = null, int $pageSize = 100)
+ * @method \Generator iterateAgentModels(string $provider, string $query = '', ?int $limit = null, int $pageSize = 20)
  * @method \Generator iterateBlockedUsers(?int $limit = null, int $pageSize = 100)
  * @method \Generator iterateCommonChats(array|string|int $user, ?int $limit = null, int $pageSize = 100)
  * @method \Generator iterateDialogs(?int $limit = null, int $pageSize = 100)
@@ -169,6 +171,7 @@ use LaraGram\Support\Traits\Macroable;
  * @method \Generator iterateSearch(array|string|int $peer, string $query = '', array $params = [], ?int $limit = null, int $pageSize = 100)
  * @method \Generator iterateStarsTransactions(array|string|int $peer = 'me', ?int $limit = null, ?string $direction = null, int $pageSize = 50, bool $ton = false)
  * @method \Generator iterateTakeoutHistory(int $takeoutId, array|string|int $peer, ?int $limit = null, int $pageSize = 100)
+ * @method \Generator iterateUnlistedStarGifts(array|int $giftIds, ?int $limit = null, int $pageSize = 50, array $params = [])
  * @method \Generator iterateWalletTransactions(?int $limit = null, ?string $direction = null, int $pageSize = 50)
  * @method array getCurrencyRates()
  * @method array getMe()
@@ -193,6 +196,7 @@ use LaraGram\Support\Traits\Macroable;
  * @method mixed approveAllJoinRequests(array|string|int $peer, ?string $link = null)
  * @method mixed approveCommunityPeerLink(array|string|int $community, array|string|int $peer, bool $reject = false)
  * @method mixed approveJoinRequest(array|string|int $peer, array|string|int $user)
+ * @method mixed assignCollectibleUsername(string $username, array|string|int|null $peer = null)
  * @method mixed buyStarGiftOnchain(string $slug, int $expectedAmount, array $params = [])
  * @method mixed cancelStarGiftOnchainOffer(int $offerMsgId)
  * @method mixed cancelStarGiftOnchainSale(string $slug)
@@ -202,6 +206,7 @@ use LaraGram\Support\Traits\Macroable;
  * @method mixed closePoll(array|string|int $peer, int $msgId, ?int $pollId = null, array $params = [])
  * @method mixed closeTonConnectSession(int $sessionId)
  * @method mixed composeRichMessageWithAI(array $text, array $params = [])
+ * @method mixed connectAgentProvider(string $provider, string $key)
  * @method mixed convertStarGift(array|string|int $gift)
  * @method mixed convertToSupergroup(array|string|int $peer)
  * @method mixed createChannel(string $title, string $about = '')
@@ -227,6 +232,7 @@ use LaraGram\Support\Traits\Macroable;
  * @method mixed deleteStories(array|string|int $peer, array|int $ids)
  * @method mixed deleteWelcomeMessage(array|string|int $peer, int $id)
  * @method mixed demoteChatMember(array|string|int $peer, array|string|int $user)
+ * @method mixed disconnectAgentProvider(string $provider)
  * @method mixed editEphemeral(array|string|int|null $peer, array|string|int $receiver, int $id, array $params = [])
  * @method mixed editFactCheck(array|string|int $peer, int $msgId, string $text)
  * @method mixed editForumTopic(array|string|int $peer, int $topicId, array $params = [])
@@ -234,10 +240,13 @@ use LaraGram\Support\Traits\Macroable;
  * @method mixed editStory(array|string|int $peer, int $id, array $params = [])
  * @method mixed exportInviteLink(array|string|int $peer, array $params = [])
  * @method mixed exportWalletSecretPhrase(?string $password = null)
+ * @method mixed getAgentProviders(int $hash = 0)
+ * @method mixed getAgentSettings()
  * @method mixed getAllDrafts()
  * @method mixed getBoostsStatus(array|string|int $peer)
  * @method mixed getBotCommands(array|string $scope = 'default', string $langCode = '')
  * @method mixed getChatMember(array|string|int $peer, array|string|int $user)
+ * @method mixed getCollectibleInfo(string $collectible)
  * @method mixed getCommunityParticipantJoinedChats(array|string|int $community, array|string|int $participant)
  * @method mixed getCommunityPeerLinkRequests(array|string|int $community, string $offset = '', int $limit = 100)
  * @method mixed getContacts()
@@ -318,10 +327,15 @@ use LaraGram\Support\Traits\Macroable;
  * @method mixed sendScheduledMessages(array|string|int $peer, array|int $ids)
  * @method mixed sendStarGiftOnchainOffer(string $slug, int $amount, int $duration)
  * @method mixed sendTopicMessage(array|string|int $peer, int $topicId, string $message, array $params = [])
+ * @method mixed sendTranscribedMedia(array|string|int $peer, array $media, array|string $words, array $params = [])
  * @method mixed sendVenue(array|string|int $peer, float $lat, float $long, string $title, string $address, array $params = [])
  * @method mixed sendWelcomeMessage(array|string|int $peer, array|string|int $receiver, string $message, array $params = [])
+ * @method mixed setAgentEffort(string $effort)
+ * @method mixed setAgentModel(string $model)
+ * @method mixed setAgentProvider(string $provider)
  * @method mixed setAiComposeStyle(array|string|int $peer, ?array $style = null)
  * @method mixed setBotCommands(array $commands, array|string $scope = 'default', string $langCode = '')
+ * @method mixed setBotDescriptionMedia(array|string $media, array|string|int|null $bot = null, array $params = [])
  * @method mixed setBotInfo(array $params = [])
  * @method mixed setBotMenuButton(array|string|int $user, array|string $button = 'commands')
  * @method mixed setBotSettings(array $settings, array|string|int|null $bot = null)
@@ -351,7 +365,7 @@ use LaraGram\Support\Traits\Macroable;
  * @method mixed toncenter(string $endpoint, array|string|null $query = null, array|string|null $payload = null, bool $post = false)
  * @method mixed transferStarGift(array|string|int $gift, array|string|int $to)
  * @method mixed translateFeedPosts(array $posts, string $toLang)
- * @method mixed translateMessages(array|string|int $peer, array|int $ids, string $toLang)
+ * @method mixed translateMessages(array|string|int $peer, array|int $ids, string $toLang, array $params = [])
  * @method mixed translateRichMessage(string $toLang, array $params = [])
  * @method mixed unbanChatMember(array|string|int $peer, array|string|int $user)
  * @method mixed unpinAllMessages(array|string|int $peer)

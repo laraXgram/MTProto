@@ -35,6 +35,7 @@ use LaraGram\MTProto\Core\Concerns\HandlesDrafts;
 use LaraGram\MTProto\Core\Concerns\DownloadsMedia;
 use LaraGram\MTProto\Core\Concerns\MessagingExtras;
 use LaraGram\MTProto\Entities\EntityParser;
+use LaraGram\MTProto\Core\Concerns\HandlesAgent;
 use LaraGram\MTProto\Core\Concerns\HandlesFeed;
 use LaraGram\MTProto\Core\Concerns\HandlesWallet;
 use LaraGram\MTProto\Core\Concerns\HandlesWidgets;
@@ -76,6 +77,7 @@ class Client
     use ManagesCommunities;
     use HandlesEphemeral;
     use InteractsWithBots;
+    use HandlesAgent;
     use HandlesFeed;
     use HandlesWallet;
     use HandlesWidgets;

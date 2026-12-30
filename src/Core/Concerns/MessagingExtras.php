@@ -109,6 +109,40 @@ trait MessagingExtras
         ]);
     }
 
+    /**
+     * Send a voice or video message's media with its transcription as the
+     * text. `$words` tells when each part of the text is spoken, so that apps
+     * can follow the playback: a list of [text, milliseconds].
+     *
+     * @param array $media an InputMedia
+     * @param string|list<array{0: string, 1: int}> $words the text, or its parts with their times
+     */
+    public function sendTranscribedMedia(string|int|array $peer, array $media, string|array $words, array $params = []): mixed
+    {
+        $text = $words;
+        if (is_array($words)) {
+            $text = '';
+            $timestamps = [];
+            foreach ($words as [$part, $time]) {
+                if ($text !== '') {
+                    $text .= ' ';
+                }
+                $timestamps[] = [
+                    '_' => 'transcriptionTimestamp',
+                    // Offsets in messages count UTF-16 units.
+                    'offset' => intdiv(strlen(mb_convert_encoding($text, 'UTF-16LE', 'UTF-8')), 2),
+                    'time_ms' => (int) $time,
+                ];
+                $text .= $part;
+            }
+            if ($timestamps !== []) {
+                $params += ['transcription_timestamps' => $timestamps];
+            }
+        }
+
+        return $this->sendMedia($peer, $media, $text, ['transcribed' => true] + $params);
+    }
+
     public function editMessage(string|int|array $peer, int $id, ?string $message = null, array $params = [], ?string $parse_mode = null): mixed
     {
         $call = ['peer' => $peer, 'id' => $id];
@@ -184,9 +218,14 @@ trait MessagingExtras
         return $this->sendChatAction($peer, 'typing');
     }
 
-    public function blockUser(string|int|array $peer): mixed
+    /**
+     * @param int|null $until unix time the block ends at, null = until unblocked
+     */
+    public function blockUser(string|int|array $peer, ?int $until = null): mixed
     {
-        return $this->invoke('contacts.block', ['id' => $peer]);
+        return $this->invoke('contacts.block', $until === null
+            ? ['id' => $peer]
+            : ['id' => $peer, 'until_date' => $until]);
     }
 
     public function unblockUser(string|int|array $peer): mixed
@@ -308,14 +347,15 @@ trait MessagingExtras
      * Translate messages of a chat to `$toLang`.
      *
      * @param int|list<int> $ids
+     * @param array<string, mixed> $params Optional: tone, ref.
      */
-    public function translateMessages(string|int|array $peer, int|array $ids, string $toLang): mixed
+    public function translateMessages(string|int|array $peer, int|array $ids, string $toLang, array $params = []): mixed
     {
-        return $this->invoke('messages.translateText', [
+        return $this->invoke('messages.translateText', array_merge([
             'peer' => $peer,
             'id' => is_array($ids) ? $ids : [$ids],
             'to_lang' => $toLang,
-        ]);
+        ], $params));
     }
 
     /**
@@ -447,7 +487,7 @@ trait MessagingExtras
      * Translate a rich message (or a peer's existing message ids) to `$toLang`.
      *
      * Provide either `$params['text']` (a list of `InputRichMessage`) or
-     * `$params['peer']` + `$params['id']` (message ids). Optional `$params['tone']`.
+     * `$params['peer']` + `$params['id']` (message ids). Optional `$params['tone']`, `$params['ref']`.
      *
      * @param array<string, mixed> $params
      */

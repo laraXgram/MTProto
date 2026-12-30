@@ -6,6 +6,7 @@ namespace LaraGram\MTProto\Core\Concerns;
 
 use LaraGram\MTProto\Core\ChatRights;
 use LaraGram\MTProto\Exceptions\MTProtoException;
+use LaraGram\MTProto\Foundation\InputMedia;
 
 /**
  * @mixin \LaraGram\MTProto\Core\Client
@@ -108,6 +109,38 @@ trait BotControls
     public function setBotInfo(array $params = []): mixed
     {
         return $this->invoke('bots.setBotInfo', array_merge(['lang_code' => ''], $params));
+    }
+
+    /**
+     * Set the photo, video or GIF shown with the bot's description in an empty
+     * chat. `$media` is a local path or an InputPhoto / InputDocument; `$bot`
+     * names a bot you own. Recognised $params: duration, w, h (for a video),
+     * lang_code.
+     */
+    public function setBotDescriptionMedia(string|array $media, string|int|array|null $bot = null, array $params = []): mixed
+    {
+        if (is_string($media)) {
+            $mime = $this->guessMimeType($media);
+            $file = $this->uploadFile($media);
+            $attributes = [InputMedia::attrAnimated(), InputMedia::attrFilename(basename($media))];
+            if ($mime !== 'image/gif') {
+                $attributes[] = InputMedia::attrVideo((int) ($params['duration'] ?? 0), (int) ($params['w'] ?? 0), (int) ($params['h'] ?? 0));
+            }
+
+            $media = $this->toResendableMedia($this->invoke('messages.uploadMedia', [
+                'peer' => ['_' => 'inputPeerSelf'],
+                'media' => str_starts_with($mime, 'image/') && $mime !== 'image/gif'
+                    ? InputMedia::uploadedPhoto($file)
+                    : InputMedia::uploadedDocument($file, $mime, $attributes),
+            ]))['id'];
+        }
+
+        $call = [$media['_'] === 'inputDocument' ? 'description_document' : 'description_photo' => $media];
+        if ($bot !== null) {
+            $call['bot'] = $bot;
+        }
+
+        return $this->setBotInfo($call + ['lang_code' => (string) ($params['lang_code'] ?? '')]);
     }
 
     /**

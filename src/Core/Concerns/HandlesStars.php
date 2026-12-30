@@ -61,6 +61,19 @@ trait HandlesStars
         return $this->pageByNextOffset('payments.getSavedStarGifts', array_merge($params, ['peer' => $peer]), 'gifts', $limit, $pageSize);
     }
 
+    /**
+     * Lazily yield the collectibles of the given gifts that aren't for sale.
+     * `$params` takes the `payments.getUnlistedStarGifts` filters: `offerable`
+     * (only those whose owner accepts offers), `attributes`, `gift_num`.
+     *
+     * @param int|list<int> $giftIds
+     * @return Generator<int, array>
+     */
+    public function iterateUnlistedStarGifts(int|array $giftIds, ?int $limit = null, int $pageSize = 50, array $params = []): Generator
+    {
+        return $this->pageByNextOffset('payments.getUnlistedStarGifts', array_merge($params, ['gift_ids' => (array) $giftIds]), 'gifts', $limit, $pageSize);
+    }
+
     public function getStarGifts(int $hash = 0): mixed
     {
         return $this->invoke('payments.getStarGifts', ['hash' => $hash]);
