@@ -82,7 +82,7 @@ class Client
     use HandlesWallet;
     use HandlesWidgets;
 
-    public const VERSION = '0.8.0';
+    public const VERSION = '0.10.0';
     public const LAYER = \LaraGram\MTProto\TL\SchemaSource::DEFAULT_LAYER;
 
     private ConnectionInterface $connection;
